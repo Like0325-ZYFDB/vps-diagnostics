@@ -4,6 +4,7 @@
 常见用法
   python3 -B vps_diagnostics.py
   python3 -B vps_diagnostics.py --read-only
+  python3 -B vps_diagnostics.py --deep --menu
   python3 -B vps_diagnostics.py --menu
   python3 -B vps_diagnostics.py --tests ip,dns,banks,cf-edge
   python3 -B vps_diagnostics.py --demo
@@ -39,6 +40,7 @@ import io
 import ipaddress
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import platform
@@ -60,7 +62,7 @@ from urllib.parse import parse_qs, urljoin, urlencode, urlsplit
 import zlib
 
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 MIB = 1024 ** 2
 NET_TIMEOUT = 8
 PAGE_LIMIT = 64 * 1024
@@ -145,11 +147,13 @@ PROJECTS = (
     ("cf-edge", "Cloudflare 边缘与 WARP"), ("cf-dns", "Cloudflare DNS 协议"),
     ("cf-http", "Cloudflare HTTP/2 与 HTTP/3"), ("cf-site", "自有 Cloudflare 站点"),
     ("cf-tunnel", "Cloudflare Tunnel"), ("client-proxy", "客户端代理端到端"),
+    ("health", "系统健康与资源限制"), ("stability", "IPv4/IPv6 HTTPS 稳定性"),
 )
 PROJECT_NAMES = dict(PROJECTS)
 CF_PROJECTS = {key for key in PROJECT_NAMES if key.startswith("cf-")}
-LOCAL_PROJECTS = {"system", "cpu", "memory", "disk", "pressure"}
-CLIENT_PROJECTS = CF_PROJECTS | {"inbound", "mtu", "iperf-tcp", "iperf-udp", "https-speed", "client-proxy"}
+LOCAL_PROJECTS = {"system", "cpu", "memory", "disk", "pressure", "health"}
+CLIENT_PROJECTS = CF_PROJECTS | {"inbound", "mtu", "iperf-tcp", "iperf-udp", "https-speed", "client-proxy", "stability"}
+STABILITY_TARGETS = (("Cloudflare", CLOUDFLARE_TRACE), ("Google", "https://www.google.com/generate_204"))
 
 
 @dataclass(frozen=True)
@@ -394,17 +398,22 @@ def mbps(size, seconds):
     return round(size * 8 / 1_000_000 / max(seconds, 0.000001), 2)
 
 
-def cpu_benchmark(workers, seconds):
+def cpu_benchmark(workers, seconds, compress=False):
     block = bytes(MIB)
     start_time = 0.0
     deadline = 0.0
     ready = threading.Event()
+    cancelled = threading.Event()
 
     def hash_work():
         ready.wait()
         count = 0
-        while time.monotonic() < deadline:
-            hashlib.sha256(block).digest()
+        data = os.urandom(MIB) if compress else block
+        while not cancelled.is_set() and time.monotonic() < deadline:
+            if compress:
+                zlib.compress(data, 1)
+            else:
+                hashlib.sha256(data).digest()
             count += 1
         return count
 
@@ -418,7 +427,10 @@ def cpu_benchmark(workers, seconds):
         finally:
             # If thread creation fails, already-started workers wake and exit immediately.
             ready.set()
-        count = sum(job.result() for job in jobs)
+        try:
+            count = sum(job.result() for job in jobs)
+        finally:
+            cancelled.set()
     return mibps(count * len(block), time.monotonic() - start_time)
 
 
@@ -434,7 +446,7 @@ def memory_benchmark(seconds, block_mib=16):
     return mibps(count * len(source), time.monotonic() - start)
 
 
-def local_benchmarks(system, seconds, available=None, cpu=True, memory=True):
+def local_benchmarks(system, seconds, available=None, cpu=True, memory=True, compress=False):
     if seconds == 0:
         return skipped("基准时长设置为 0")
     quota = system["cgroup"].get("CPU配额_核")
@@ -447,6 +459,8 @@ def local_benchmarks(system, seconds, available=None, cpu=True, memory=True):
             details.update(CPU单线程_SHA256_MiB_s=cpu_benchmark(1, seconds), CPU线程数=workers)
             if workers > 1:
                 details["CPU并行_SHA256_MiB_s"] = cpu_benchmark(workers, seconds)
+            if compress:
+                details["CPU并行_DEFLATE_MiB_s"] = cpu_benchmark(workers, seconds, compress=True)
             outcomes["cpu"] = result("ok")
         except (OSError, RuntimeError, MemoryError) as exc:
             status = "partial" if "CPU单线程_SHA256_MiB_s" in details else "unavailable"
@@ -518,6 +532,45 @@ def synchronous_write_latency(descriptor, size):
     return distribution(times)
 
 
+def direct_disk_io(descriptor, size):
+    if not all(hasattr(os, name) for name in ("O_DIRECT", "preadv", "pwritev")):
+        return skipped("此平台缺少 O_DIRECT 或矢量 I/O")
+    if size < MIB:
+        return skipped("直接 I/O 需要至少 1 MiB 的测量空间")
+    rows = []
+    try:
+        direct = os.open(f"/proc/self/fd/{descriptor}", os.O_RDWR | os.O_DIRECT)
+        try:
+            for block_size, operations in ((4096, 128), (65536, 64), (524288, 24), (MIB, 16)):
+                count = min(operations, size // block_size)
+                offsets = [index * block_size for index in random.Random(block_size).sample(range(size // block_size), count)]
+                with mmap.mmap(-1, block_size) as aligned:
+                    aligned[:] = os.urandom(block_size)
+                    rates = {}
+                    for label, operation in (("读", os.preadv), ("写", os.pwritev)):
+                        times = []
+                        start = time.monotonic()
+                        for index, offset in enumerate(offsets):
+                            if label == "写":
+                                struct.pack_into("=Q", aligned, 0, index)
+                            began = time.monotonic()
+                            if operation(direct, [aligned], offset) != block_size:
+                                raise OSError("直接 I/O 提前结束")
+                            times.append((time.monotonic() - began) * 1000)
+                        if label == "写":
+                            os.fsync(direct)
+                        elapsed = time.monotonic() - start
+                        rates.update({f"{label}_MiB_s": mibps(count * block_size, elapsed),
+                                      f"{label}_IOPS": round(count / max(elapsed, 0.000001), 2),
+                                      f"{label}调用延迟_ms": distribution(times)})
+                rows.append({"块_KiB": block_size // 1024, "每方向操作数": count, **rates})
+        finally:
+            os.close(direct)
+    except (OSError, MemoryError, ValueError) as exc:
+        return result("partial" if rows else "skipped", 数据=rows, 原因=f"直接 I/O 未完成（{clean(exc, 120)}）")
+    return result("ok", 数据=rows, 说明="O_DIRECT、单队列随机偏移。写吞吐含批末同步，单次延迟不含批末同步。")
+
+
 def mount_filesystem(directory, mountinfo=None):
     location = Path(directory).resolve()
     best = (-1, "")
@@ -534,7 +587,7 @@ def mount_filesystem(directory, mountinfo=None):
     return best[1]
 
 
-def disk_benchmark(directory, size_mib):
+def disk_benchmark(directory, size_mib, direct=False):
     if size_mib == 0:
         return skipped("磁盘数据量设置为 0")
     if not hasattr(os, "O_TMPFILE"):
@@ -581,12 +634,15 @@ def disk_benchmark(directory, size_mib):
                     raise OSError("磁盘读取提前结束")
                 received += length
             read_seconds = time.monotonic() - start
+            details = {}
+            if direct:
+                details["直接随机IO"] = skipped("tmpfs 是内存文件系统") if filesystem == "tmpfs" else direct_disk_io(descriptor, size)
             return result("ok", 数据_MiB=size_mib, 文件系统=filesystem, 顺序写入含同步_MiB_s=mibps(size, write_seconds),
                           顺序读取_MiB_s=mibps(received, read_seconds),
                           已请求丢弃本测试文件的页缓存=advise,
                           随机4KiB_单队列=random_disk_io(descriptor, size),
                           单次4KiB写入加fsync延迟_ms=synchronous_write_latency(descriptor, size),
-                          说明="缓冲 I/O。缓存、预读、底层去重和宿主机都会影响结果。")
+                          说明="缓冲 I/O。缓存、预读、底层去重和宿主机都会影响结果。", **details)
     except (OSError, MemoryError) as exc:
         return result("unavailable", 原因=clean(exc))
     finally:
@@ -953,7 +1009,8 @@ def probe_page(url, family, allowed_hosts, request=https_request):
                               "missing_or_retired", "server_error"):
                     return result(status, HTTP=code, 信号=signal_name, 正文状态="读取失败", 跳转链=hops,
                                   **retry_after_hint(metadata.get("retry-after")))
-            return result(detail["status"], HTTP=code, 跳转链=hops)
+            reason = {"原因": detail["原因"]} if detail.get("原因") else {}
+            return result(detail["status"], HTTP=code, 跳转链=hops, **reason)
         if code not in REDIRECTS:
             signal_name, controls, html_sample, heading = page_signals(metadata, body)
             status = classify_http(code, signal_name)
@@ -1486,7 +1543,7 @@ def iplocate_profile(address, family, request, token):
                   国家地区=country_code(data.get("country_code")), 城市=clean(data.get("city") or ""), 标记=indicators)
 
 
-def dns_report(family):
+def dns_sample(family):
     name = "www.cloudflare.com"
     start = time.monotonic()
     try:
@@ -1497,16 +1554,40 @@ def dns_report(family):
     comparisons = {"系统DNS": local}
     for kind, code in (("A", 1), ("AAAA", 28)):
         query = urlencode({"name": name, "type": kind})
+        start = time.monotonic()
         detail, _, body = https_request("https://cloudflare-dns.com/dns-query?" + query, family,
                                         limit=8192, headers={"Accept": "application/dns-json"})
         data = json_payload(detail, body)
         records = (data or {}).get("Answer")
         answers = [clean(item.get("data", "")) for item in (records if isinstance(records, list) else [])
                    if isinstance(item, dict) and item.get("type") == code]
-        comparisons["Cloudflare_DoH_" + kind] = result("ok" if answers else "unavailable", 地址=answers,
+        comparisons["Cloudflare_DoH_" + kind] = result("ok" if answers else "unavailable", 地址=answers, 耗时_ms=monotonic_ms(start),
                                                        DNS响应码=(data or {}).get("Status"), 请求=detail)
     return {"样本域名": name, "说明": "DNS/CDN 的答案可能随递归器和位置变化。DoH 连接本身使用系统 DNS。",
             **comparisons}
+
+
+def dns_report(family, rounds=1):
+    samples = [dns_sample(family) for _ in range(rounds)]
+    if rounds == 1:
+        return samples[0]
+    report = dict(samples[0])
+    for name, row in samples[0].items():
+        if not isinstance(row, dict):
+            continue
+        attempts = [sample[name] for sample in samples]
+        timings = []
+        for attempt in attempts:
+            if attempt["status"] == "ok":
+                timing = attempt.get("耗时_ms", attempt.get("请求", {}).get("已耗时_ms"))
+                if timing is not None:
+                    timings.append(timing)
+        report[name] = result(combined_status(attempts), 计划轮数=rounds,
+                              成功轮数=sum(attempt["status"] == "ok" for attempt in attempts),
+                              地址=list(dict.fromkeys(address for attempt in attempts for address in attempt.get("地址", []))),
+                              耗时分布_ms=distribution(timings), 轮次=attempts)
+    report["说明"] += " 重复查询同一名称，结果含缓存影响。"
+    return report
 
 
 def dnsbl_query(name):
@@ -1952,7 +2033,8 @@ def ping_target(target, family, count):
     deltas = [abs(next_rtt - rtt) for rtt, next_rtt in zip(times, times[1:])]
     stats = result("ok" if received else "unavailable", 发出=sent, 收到=received,
                    丢包百分比=round((sent - received) * 100 / max(1, sent), 2),
-                   RTT样本_ms=times, 相邻RTT差绝对值均值_ms=round(statistics.mean(deltas), 2) if deltas else None)
+                   RTT样本_ms=times, RTT分布_ms=distribution(times),
+                   相邻RTT差绝对值均值_ms=round(statistics.mean(deltas), 2) if deltas else None)
     if times:
         stats.update(最小_ms=min(times), 中位_ms=statistics.median(times), 最大_ms=max(times))
     return stats
@@ -1969,7 +2051,8 @@ def route_probe(label, host, family, samples, trace):
     if not trace:
         return result_row
     selector = "-6" if selected == socket.AF_INET6 else "-4"
-    mtr = run_tool(["mtr", selector, "-n", "-r", "-w", "-c", "6", "-m", "24", target], 28)
+    cycles = min(samples, 20) if samples > 12 else 6
+    mtr = run_tool(["mtr", selector, "-n", "-r", "-w", "-c", str(cycles), "-m", "24", target], cycles + 22)
     result_row["MTR"] = mtr
     if mtr["status"] != "ok":
         result_row["Traceroute"] = run_tool(["traceroute", selector, "-n", "-q", "1", "-w", "1",
@@ -2049,7 +2132,7 @@ def sample_under_load(operation, baseline, records):
     return value, loaded
 
 
-def speed_report(family, size_mib, samples, proxy_port=None, collect_latency=True):
+def speed_report(family, size_mib, samples, proxy_port=None, collect_latency=True, progress=None):
     if size_mib == 0:
         return skipped("HTTPS 吞吐数据量设置为 0")
     down_size = size_mib * MIB
@@ -2057,10 +2140,12 @@ def speed_report(family, size_mib, samples, proxy_port=None, collect_latency=Tru
     body = os.urandom(up_size)
     down_rows, up_rows = [], []
     if collect_latency:
-        baseline, records = latency_baseline(CLOUDFLARE_SPEED_HOST, 443, family, 8)
+        baseline, records = latency_baseline(CLOUDFLARE_SPEED_HOST, 443, family, 24 if samples > 3 else 8)
     else:
         baseline, records = skipped("代理链路独立计时，直连握手延迟不用于该链路"), []
-    for _ in range(samples):
+    for index in range(samples):
+        if progress:
+            progress(f"Cloudflare HTTPS 吞吐 · 第 {index + 1}/{samples} 轮")
         down_url = f"https://{CLOUDFLARE_SPEED_HOST}/__down?bytes={down_size}"
         (down, _, _), down_latency = sample_under_load(
             lambda: https_request(down_url, family, timeout=35, limit=down_size, transfer=True, proxy_port=proxy_port),
@@ -2089,6 +2174,8 @@ def speed_report(family, size_mib, samples, proxy_port=None, collect_latency=Tru
     status = "ok" if valid == 2 * samples else "partial" if valid else "unavailable"
     return result(status, 端点="speed.cloudflare.com", 每轮下载目标字节=down_size, 每轮上传目标字节=up_size,
                   下载中位_Mbps=median_of(down_rows, "下载_Mbps"), 上传中位_Mbps=median_of(up_rows, "上传_Mbps"),
+                  计划轮数=samples, 下载速率分布_Mbps=distribution([row["下载_Mbps"] for row in down_rows if "下载_Mbps" in row]),
+                  上传速率分布_Mbps=distribution([row["上传_Mbps"] for row in up_rows if "上传_Mbps" in row]),
                   空载TCP延迟=baseline, 下载=down_rows, 上传=up_rows,
                   说明="单连接 HTTPS 短测。TCP 连接延迟仅用于所列测点和样本。")
 
@@ -2188,6 +2275,20 @@ def iperf_report(args, family):
                   UDP限速_Mbps=args.udp_mbps, 空载TCP延迟=baseline, TCP=tcp,
                   UDP=udp if udp else skipped("UDP 速率设为 0") if "iperf-udp" in selected else [],
                   说明="负载延迟写明取样端点；UDP 报文大小比较可受分片等因素影响，路径 MTU 另测。")
+
+
+def iperf_targets(args, family):
+    targets = ([("主测点", args.iperf_host)] if args.iperf_host else []) + args.iperf_peer
+    if not targets:
+        return iperf_report(args, family)
+    data = []
+    for name, host in targets:
+        report_progress(args, f"iperf3 · {name} · {host}")
+        data.append({**iperf_report(argparse.Namespace(**{**vars(args), "iperf_host": host}), family), "测点": name})
+    report = dict(data[0])
+    if len(data) > 1:
+        report["其他测点"] = data[1:]
+    return report
 
 
 def mtu_report(host, family):
@@ -2453,6 +2554,17 @@ def cloudflare_report(args, family):
         return report
 
 
+def cgroup_v2_path():
+    leaf = Path("/sys/fs/cgroup")
+    for line in read_text("/proc/self/cgroup").splitlines():
+        if line.startswith("0::/"):
+            parts = Path(line[4:].lstrip("/")).parts
+            if ".." not in parts:
+                leaf = leaf.joinpath(*parts)
+            break
+    return leaf
+
+
 def resource_snapshot():
     counters = read_text("/proc/stat").split("\n", 1)[0].split()[1:9]
     if len(counters) != 8 or not all(value.isdigit() for value in counters):
@@ -2462,14 +2574,7 @@ def resource_snapshot():
         for kind, total in re.findall(r"^(some|full)\b[^\n]*\btotal=(\d+)", read_text(f"/proc/pressure/{name}"), re.M):
             if (name, kind) != ("cpu", "full"):
                 pressure[f"{name}.{kind}"] = int(total)
-    leaf = Path("/sys/fs/cgroup")
-    for line in read_text("/proc/self/cgroup").splitlines():
-        if line.startswith("0::/"):
-            parts = Path(line[4:].lstrip("/")).parts
-            if ".." not in parts:
-                leaf = leaf.joinpath(*parts)
-            break
-    throttling = {key: int(value) for key, value in proc_kv(read_text(leaf / "cpu.stat"), " ").items()
+    throttling = {key: int(value) for key, value in proc_kv(read_text(cgroup_v2_path() / "cpu.stat"), " ").items()
                   if key in ("nr_periods", "nr_throttled", "throttled_usec") and value.isdigit()}
     return time.monotonic(), [int(value) for value in counters], pressure, throttling
 
@@ -2493,6 +2598,34 @@ def resource_delta(before, after):
                   PSI阻塞百分比=pressure if pressure else skipped("未读到 PSI 累计计数"),
                   当前cgroup_CPU限流计数增量=cgroup if cgroup else skipped("未读到 cgroup v2 cpu.stat 计数"),
                   说明="CPU 与 PSI 基于测量窗口内增量，宿主机全局情况可能未暴露给虚拟机。")
+
+
+def health_report(directory, groups):
+    vm = proc_kv(read_text("/proc/vmstat"), " ")
+    cgroup = cgroup_v2_path()
+    memory_events = proc_kv(read_text(cgroup / "memory.events"), " ")
+    network = {}
+    for line in read_text("/proc/net/dev").splitlines()[2:]:
+        interface, _, counters = line.partition(":")
+        fields = counters.split()
+        if interface.strip() != "lo" and len(fields) == 16 and all(field.isdigit() for field in fields):
+            network[interface.strip()] = {label: int(fields[index]) for index, label in (
+                (2, "接收错误"), (3, "接收丢弃"), (10, "发送错误"), (11, "发送丢弃"))}
+    try:
+        inode = os.statvfs(directory)
+        space = result("ok", inode总数=inode.f_files or None, 当前用户可用inode数=inode.f_favail if inode.f_files else None)
+    except OSError as exc:
+        space = result("unavailable", 原因=clean(exc))
+    clock = run_tool(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], 3)
+    oom = int(vm["oom_kill"]) if vm.get("oom_kill", "").isdigit() else None
+    memory = {key: int(value) for key, value in memory_events.items()
+              if key in ("high", "max", "oom", "oom_kill") and value.isdigit()}
+    reads = [value for value in (oom, memory if memory else None, network if network else None,
+                                  space.get("inode总数")) if value is not None]
+    return result("ok" if len(reads) == 4 else "partial" if reads else "unavailable",
+                  系统OOM终止总数=oom, 当前cgroup内存事件=memory, 资源限制=groups, 接口错误和丢弃累计计数=network,
+                  磁盘inode=space, 时钟同步=clock,
+                  说明="累计值可能包含历史事件。接口统计和系统 OOM 计数的可见范围取决于虚拟化。")
 
 
 def inbound_report(args, family, outside=False):
@@ -2543,6 +2676,40 @@ def public_report(family, workers=4):
         return list(pool.map(check_site, PUBLIC_SITES))
 
 
+def stability_sample(target, count, request=https_request):
+    name, url, label, family = target
+    rows, failures = [], 0
+    for index in range(count):
+        began = time.monotonic()
+        row, _, _ = request(url, family, limit=0, timeout=6)
+        rows.append({**row, "端到端_ms": monotonic_ms(began)})
+        failures = failures + 1 if row["status"] == "dns_error" else 0
+        if failures >= 2:
+            break
+        if index + 1 < count:
+            time.sleep(0.5)
+    valid = [row for row in rows if row.get("HTTP") is not None]
+    usable = [row for row in valid if 200 <= row["HTTP"] < 400]
+    timings = {metric: distribution([row[metric] for row in valid if metric in row]) for metric in
+               ("DNS_ms", "TCP_ms", "TLS_ms", "请求到响应头_ms", "端到端_ms")}
+    expiries = [row["证书到期_UTC"] for row in rows if row.get("证书到期_UTC")]
+    return result("ok" if len(usable) == count else "partial" if valid else "unavailable",
+                  测点=name, 主机=urlsplit(url).hostname, 地址族=label, 计划次数=count, 尝试次数=len(rows),
+                  取得HTTP次数=len(valid), 成功HTTP次数=len(usable),
+                  HTTP状态=dict(Counter(str(row["HTTP"]) for row in valid)),
+                  失败阶段=dict(Counter(row["status"] for row in rows if row.get("HTTP") is None)),
+                  失败原因=list(dict.fromkeys(row["原因"] for row in rows if row.get("原因"))),
+                  时延分布=timings, 最早证书到期_UTC=min(expiries, default=None), 样本=rows)
+
+
+def stability_report(args, family):
+    targets = STABILITY_TARGETS + tuple(args.https_target)
+    work = [(name, url, label, kind) for name, url in targets for label, kind, _ in checked_egress_families(family)]
+    with ThreadPoolExecutor(max_workers=2 if args.read_only else 4) as pool:
+        rows = list(pool.map(lambda target: stability_sample(target, args.stability_samples), work))
+    return result(combined_status(rows), 测点=rows, 说明="按地址族建立新 HTTPS 连接，统计 2xx/3xx、失败阶段和经验证证书的到期时间。")
+
+
 def ip_report(family, include_drop, feed_cap=24, workers=6):
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = {label: pool.submit(egress, kind) for label, kind, _ in checked_egress_families(family)}
@@ -2569,17 +2736,22 @@ def network_report(args, client=False):
 
         ip = pool.submit(ip_report, family, not args.skip_spamhaus_drop, args.feed_cap, workers) if "ip" in selected else None
         queue_test(selected & {"banks", "bank-browser"}, "银行", bank_section, args, family)
-        queue_test("dns" in selected, "DNS", dns_report, family)
+        queue_test("dns" in selected, "DNS", dns_report, family, args.dns_rounds)
         queue_test("websites" in selected, "公开服务", public_report, family, min(4, workers))
+        queue_test("stability" in selected, "HTTPS稳定性", stability_report, args, family)
         queue_test(selected & CF_PROJECTS, "Cloudflare", cloudflare_report, args, family)
         queue_test("inbound" in selected, "公网入站对照" if client else "公网入站和监听", inbound_report, args, family, client)
-        queue_test("mtu" in selected, "路径MTU", mtu_report, args.inbound_host or args.iperf_host, family)
+        mtu_target = args.inbound_host or args.iperf_host or (args.iperf_peer[0][1] if args.iperf_peer else None)
+        queue_test("mtu" in selected, "路径MTU", mtu_report, mtu_target, family)
         queue_test("smtp" in selected and args.smtp_host, "SMTP出站", mail_port, args.smtp_host, family)
         if "smtp" in selected and not args.smtp_host:
             report["SMTP出站"] = skipped("可用 --smtp-host 指定自己的邮件服务器")
 
         if "routes" in selected:
             routes = [(f"Cloudflare {label}", target, kind, False) for label, kind, target in families]
+            if args.deep:
+                google = {"IPv4": "8.8.8.8", "IPv6": "2001:4860:4860::8888"}
+                routes.extend((f"Google DNS {label}", google[label], kind, False) for label, kind, _ in families)
             if args.china_routes and family != socket.AF_INET6:
                 routes.extend((label, host, socket.AF_INET, True) for label, host in CHINA_ROUTES)
             routes.extend((label, host, family, True) for label, host in args.route)
@@ -2594,9 +2766,11 @@ def network_report(args, client=False):
     capture_pressure = "pressure" in selected and bool(selected & {"https-speed", "iperf-tcp", "iperf-udp"})
     before_speed = resource_snapshot() if capture_pressure else None
     if "https-speed" in selected:
-        report["直连HTTPS吞吐" if client else "HTTPS吞吐"] = speed_report(family, args.net_mib, args.net_samples)
+        progress = (lambda message: report_progress(args, message)) if args.deep else None
+        report["直连HTTPS吞吐" if client else "HTTPS吞吐"] = speed_report(
+            family, args.net_mib, args.net_samples, progress=progress)
     if selected & {"iperf-tcp", "iperf-udp"}:
-        report["持续双向与UDP" if client else "iperf3吞吐"] = iperf_report(args, family)
+        report["持续双向与UDP" if client else "iperf3吞吐"] = iperf_targets(args, family)
     if "client-proxy" in selected:
         report["客户端代理端到端"] = client_proxy_report(args, family)
     if capture_pressure:
@@ -2611,6 +2785,7 @@ def protected_options(args, available):
     if args.read_only:
         protected.bench_seconds = protected.disk_mib = protected.net_mib = 0
         protected.iperf_host = None
+        protected.iperf_peer = []
         protected.bank_browser = False
         protected.feed_cap = 2
         notes.append("只读巡检跳过主动 CPU、磁盘、网络吞吐和浏览器负载；信誉数据每份最多 2 MiB。")
@@ -2619,16 +2794,29 @@ def protected_options(args, available):
         protected.disk_mib = min(protected.disk_mib, 16)
         protected.net_mib = min(protected.net_mib, 8)
         protected.bench_seconds = min(protected.bench_seconds, 1)
+        protected.local_rounds = 1
+        protected.direct_io = False
+        protected.net_samples = min(protected.net_samples, 2)
         notes.append("可用内存少于 256 MiB，限制并发、名单缓冲和测试数据量。")
         if available < 96:
             protected.bench_seconds = protected.disk_mib = protected.net_mib = 0
             protected.iperf_host = None
+            protected.iperf_peer = []
             notes.append("可用内存少于 96 MiB，跳过主动负载。")
+    elif args.deep and available is None:
+        protected.bench_seconds = min(protected.bench_seconds, 1)
+        protected.local_rounds = 1
+        protected.disk_mib = min(protected.disk_mib, 16)
+        protected.direct_io = False
+        notes.append("无法核实内存余量，回退至短时本机基准。")
     if protected.bank_browser and (available is None or available < 512):
         protected.bank_browser = False
         notes.append("浏览器需确认至少 512 MiB 可用内存，本次跳过。")
-    return protected, {"只读巡检": args.read_only, "可用内存_MiB": round(available, 1) if available is not None else None,
-                       "磁盘有效上限_MiB": protected.disk_mib, "每轮HTTPS下载上限_MiB": protected.net_mib,
+    return protected, {"只读巡检": args.read_only, "深度测试": args.deep,
+                       "本机计划轮数": protected.local_rounds, "CPU与内存每阶段目标_秒": protected.bench_seconds,
+                       "每轮HTTPS下载上限_MiB": protected.net_mib, "HTTPS计划轮数": protected.net_samples,
+                       "可用内存_MiB": round(available, 1) if available is not None else None,
+                       "磁盘有效上限_MiB": protected.disk_mib,
                        "信誉单份上限_MiB": protected.feed_cap, "自动调整": notes}
 
 
@@ -2646,6 +2834,10 @@ def project_scope(args):
 
 def default_projects(args):
     selected = project_scope(args).copy()
+    if not args.deep:
+        selected.discard("health")
+        if not args.https_target:
+            selected.discard("stability")
     if not args.bank_browser:
         selected.discard("bank-browser")
     if args.client_only and args.client_proxy_port:
@@ -2688,6 +2880,8 @@ def print_project_menu(args, stream):
     allowed = project_scope(args)
     defaults = default_projects(args)
     print("VPS 诊断项目    [*] 默认选中", file=stream)
+    if args.deep:
+        print(f"深度模式 · 本机基准 {args.local_rounds} 轮，每阶段 {args.bench_seconds} 秒，按项目产生真实负载。", file=stream)
     for index, (key, title) in enumerate(PROJECTS, 1):
         if key in allowed:
             mark = "*" if key in defaults else " "
@@ -2717,7 +2911,8 @@ def project_results(report, args, selected):
     families = list(cf.get("地址族", {}).values())
     bank = net.get("银行", {}).get("站点", [])
     hardware = report.get("CPU与内存基准", {})
-    pressure = [row for row in (report.get("本机测试阶段资源争抢"), net.get("测速阶段资源争抢")) if row]
+    pressure = [row for row in (report.get("空载资源观测"), report.get("本机测试阶段资源争抢"),
+                                net.get("测速阶段资源争抢")) if row]
     iperf = net.get("iperf3吞吐", net.get("持续双向与UDP", {}))
     inbound = net.get("公网入站和监听", net.get("公网入站对照", {}))
 
@@ -2737,12 +2932,16 @@ def project_results(report, args, selected):
         return result(status, **({"原因": reasons[0]} if status == "skipped" and reasons else {}))
 
     def iperf_row(key):
-        values = iperf.get(key, iperf)
-        return fold(values) if isinstance(values, list) else values
+        checks = []
+        for site in (iperf, *iperf.get("其他测点", [])):
+            values = site.get(key, site)
+            checks.append(fold(values) if isinstance(values, list) else values)
+        return checks[0] if len(checks) == 1 else fold(checks)
 
     available = {
         "system": report.get("系统概况"), "cpu": hardware.get("分项", {}).get("cpu", hardware),
         "memory": hardware.get("分项", {}).get("memory", hardware), "disk": report.get("磁盘基准"), "pressure": fold(pressure),
+        "health": report.get("系统健康"), "stability": net.get("HTTPS稳定性"),
         "ip": net.get("IP质量"), "dns": fold(row for row in net.get("DNS", {}).values() if isinstance(row, dict)),
         "routes": fold(item.get("ICMP", item) for item in net.get("延迟及回程", {}).get("样本", [])),
         "websites": fold(net.get("公开服务", []), count_http=True),
@@ -2790,17 +2989,32 @@ def make_report(args):
             mode = label
     report = {"版本": VERSION, "启动时间_UTC": started, "网络模式": mode if args.offline else f"{mode} / {args.family}",
               "运行保护": safeguards}
-    before = resource_snapshot() if "pressure" in selected else None
     if "system" in selected:
         report["系统概况"] = inventory(args.disk_dir, groups)
+    if "health" in selected:
+        report["系统健康"] = health_report(args.disk_dir, groups)
+    before = resource_snapshot() if "pressure" in selected else None
+    if args.deep and before is not None:
+        report_progress(args, "收集 15 秒空载资源基线")
+        time.sleep(15)
+        after = resource_snapshot()
+        report["空载资源观测"] = resource_delta(before, after)
+        before = after
     if selected & {"cpu", "memory"}:
         cpu_input = report.get("系统概况") or {"cgroup": groups, "进程可用的逻辑CPU数": cpu_counts()[1]}
-        report["CPU与内存基准"] = local_benchmarks(cpu_input, args.bench_seconds, available,
-                                                 cpu="cpu" in selected, memory="memory" in selected)
+        operation = lambda: local_benchmarks(cpu_input, args.bench_seconds, available,
+                                             cpu="cpu" in selected, memory="memory" in selected,
+                                             compress=args.deep and args.local_rounds > 1)
+        metrics = ("CPU单线程_SHA256_MiB_s", "CPU并行_SHA256_MiB_s", "CPU并行_DEFLATE_MiB_s", "内存复制_MiB_s")
+        report["CPU与内存基准"] = repeated_local(args, "CPU 与内存", operation, metrics, args.bench_seconds > 0)
     if "disk" in selected:
-        report["磁盘基准"] = disk_benchmark(args.disk_dir, args.disk_mib)
+        operation = lambda: disk_benchmark(args.disk_dir, args.disk_mib, args.direct_io)
+        report["磁盘基准"] = repeated_local(args, "匿名磁盘 I/O", operation,
+                                           ("顺序写入含同步_MiB_s", "顺序读取_MiB_s"), args.disk_mib > 0)
     if "pressure" in selected:
         report["本机测试阶段资源争抢"] = resource_delta(before, resource_snapshot())
+    if not args.offline and selected - LOCAL_PROJECTS:
+        report_progress(args, "检查回程、DNS、出口信誉及所选外部站点")
     report["网络"] = (skipped("离线模式") if args.offline else network_report(args, client=args.client_only)
                     if selected - LOCAL_PROJECTS else result("not_selected"))
     report["项目结果"] = project_results(report, args, selected)
@@ -2808,10 +3022,55 @@ def make_report(args):
     return report
 
 
+def report_progress(args, message):
+    if getattr(args, "show_progress", False):
+        print(message, file=sys.stderr, flush=True)
+
+
+def repeated_local(args, name, operation, metrics, enabled):
+    if args.local_rounds == 1 or not enabled:
+        return operation()
+    samples, reason = [], None
+    for index in range(args.local_rounds):
+        remaining = available_memory_mib(cgroup_limits())
+        if remaining is not None and remaining < 256:
+            reason = "本轮开始前可用内存低于 256 MiB，提前结束"
+            break
+        report_progress(args, f"{name} · 第 {index + 1}/{args.local_rounds} 轮")
+        started = time.monotonic()
+        sample = operation()
+        samples.append({**sample, "耗时_秒": round(time.monotonic() - started, 2)})
+        if sample["status"] == "skipped":
+            reason = sample.get("原因")
+            break
+    if not samples:
+        return skipped(reason or "没有可运行的采样轮次")
+    representative = next((sample for sample in samples if sample["status"] == "ok"), samples[0])
+    values = {key: distribution([sample[key] for sample in samples if sample.get(key) is not None]) for key in metrics}
+    rates = {key: stats["中位"] for key, stats in values.items() if stats["样本数"]}
+    status = combined_status(samples)
+    if status == "ok" and len(samples) < args.local_rounds:
+        status = "partial"
+    summary = {**representative, **rates, "status": status, "计划轮数": args.local_rounds, "轮次": samples, "轮间分布": values}
+    if reason:
+        summary["原因"] = reason
+    if "分项" in representative:
+        parts = {}
+        for key in representative["分项"]:
+            children = [sample["分项"][key] for sample in samples if key in sample.get("分项", {})]
+            state = combined_status(children)
+            if state == "ok" and len(children) < args.local_rounds:
+                state = "partial"
+            parts[key] = result(state, **({"原因": reason} if reason else {}))
+        summary["分项"] = parts
+    return summary
+
+
 def demo_report(args, selected):
     # Documentation-only addresses and synthetic observations. Never call a live probe from this function.
     report = {"版本": VERSION, "网络模式": "演示 / 全部数据为模拟", "启动时间_UTC": "模拟未启动测量",
-              "运行保护": {"只读巡检": args.read_only, "说明": "演示不联网，不启动浏览器，不执行基准。"},
+              "运行保护": {"只读巡检": args.read_only, "深度测试": args.deep,
+                           "说明": "演示不联网，不启动浏览器，不执行基准。"},
               "耗时_秒": 0.0, "网络": {}}
     if "system" in selected:
         report["系统概况"] = {"系统": "Ubuntu 24.04 LTS", "架构": "x86_64", "CPU": "AMD EPYC 7B13",
@@ -2826,13 +3085,35 @@ def demo_report(args, selected):
             speeds.update(CPU单线程_SHA256_MiB_s=647.2, CPU并行_SHA256_MiB_s=1112.8)
         if not args.read_only and "memory" in parts:
             speeds["内存复制_MiB_s"] = 11600.5
+        if args.deep and "cpu" in parts:
+            speeds["CPU并行_DEFLATE_MiB_s"] = 122.5
+        if args.deep:
+            speeds["计划轮数"] = 3
+            speeds["轮间分布"] = {key: distribution([value * 0.96, value, value * 1.02])
+                                 for key, value in speeds.items() if key != "计划轮数"}
         report["CPU与内存基准"] = result(combined_status(parts.values()), 分项=parts, **speeds)
     if "disk" in selected:
-        report["磁盘基准"] = skipped("只读巡检") if args.read_only else result("ok", 数据_MiB=32, 文件系统="ext4",
+        report["磁盘基准"] = skipped("只读巡检或数据量设为 0") if args.read_only or not args.disk_mib else result("ok", 数据_MiB=32, 文件系统="ext4",
             顺序写入含同步_MiB_s=291.4, 顺序读取_MiB_s=512.7, 随机4KiB_单队列={"读取_IOPS": 8100, "写入含末尾同步_IOPS": 10500},
             单次4KiB写入加fsync延迟_ms={"样本数": 24, "P95": 3.8})
+        if args.deep and args.disk_mib:
+            report["磁盘基准"].update(数据_MiB=args.disk_mib, 计划轮数=3, 轮间分布={
+                "顺序写入含同步_MiB_s": distribution([265.8, 291.4, 305.2]),
+                "顺序读取_MiB_s": distribution([491.5, 512.7, 520.2])}, 直接随机IO=result("ok", 数据=[
+                {"块_KiB": size, "读_MiB_s": read, "写_MiB_s": write, **(
+                    {"读调用延迟_ms": {"P95": latency}, "写调用延迟_ms": {"P95": latency + 0.2}}
+                    if latency is not None else {})}
+                for size, read, write, latency in ((4, 55.8, 48.5, 0.21), (64, 276.3, 159.4, 0.64),
+                                                  (512, 445.8, 272.1, 1.28), (1024, 516, 311.2, None))]))
     if "pressure" in selected:
         report["本机测试阶段资源争抢"] = skipped("只读巡检") if args.read_only else result("ok", CPU被宿主机抢占百分比=1.4, PSI阻塞百分比={"io.some": 2.7})
+        if args.deep:
+            report["空载资源观测"] = result("ok", 采样窗口_秒=15.0, CPU被宿主机抢占百分比=0.4, 等待IO百分比=0.1)
+    if "health" in selected:
+        report["系统健康"] = result("ok", 系统OOM终止总数=0, 当前cgroup内存事件={"oom": 0, "oom_kill": 0},
+                                资源限制={"CPU配额_核": 2, "内存余量_MiB": 1536},
+                                磁盘inode={"当前用户可用inode数": 1956480}, 时钟同步=result("ok", 输出=["yes"]),
+                                接口错误和丢弃累计计数={"eth0": {"接收错误": 0, "接收丢弃": 7, "发送错误": 0, "发送丢弃": 0}})
 
     net = report["网络"]
     if "ip" in selected:
@@ -2868,14 +3149,27 @@ def demo_report(args, selected):
     if "routes" in selected:
         samples = (("Cloudflare IPv6", 19.8, 0),) if args.family == "6" else (
             ("广东电信", 157.2, 0), ("广东联通", 169.1, 0), ("广东移动", 186.3, 1.7))
-        net["延迟及回程"] = {"样本": [{"目标": carrier, "ICMP": result("ok", 中位_ms=rtt, 丢包百分比=loss)}
+        net["延迟及回程"] = {"样本": [{"目标": carrier, "ICMP": result("ok", 中位_ms=rtt, 丢包百分比=3.33 if args.deep and loss else loss,
+                                 **({"发出": 30, "收到": 30 if not loss else 29,
+                                     "RTT分布_ms": {"P95": rtt + 15}, "相邻RTT差绝对值均值_ms": 3.4} if args.deep else {}))}
                                         for carrier, rtt, loss in samples]}
+    if "stability" in selected:
+        net["HTTPS稳定性"] = result("partial", 测点=[
+            result("ok", 测点="Cloudflare", 地址族="IPv4", 计划次数=8, 尝试次数=8, 成功HTTP次数=8, HTTP状态={"200": 8},
+                   时延分布={key: distribution(values) for key, values in (("端到端_ms", [24, 26, 27, 27, 30, 31, 33, 35]),
+                            ("TLS_ms", [9, 10, 10, 12, 12, 13, 14, 15]))}, 最早证书到期_UTC="2027-02-15T18:00:00+00:00"),
+            result("partial", 测点="Google", 地址族="IPv4", 计划次数=8, 尝试次数=8, 成功HTTP次数=7,
+                   HTTP状态={"204": 7}, 失败阶段={"tcp_error": 1}, 时延分布={"端到端_ms": distribution([38, 41, 41, 45, 45, 52, 68])})])
     if "websites" in selected:
         net["公开服务"] = [{"站点": name, **result("http_ok" if code == 200 else "challenge", HTTP=code)} for name, code in
                          (("Cloudflare", 200), ("YouTube", 200), ("Netflix", 200), ("ChatGPT", 403), ("Claude", 200), ("Gemini", 200))]
     if "https-speed" in selected:
         net["直连HTTPS吞吐" if args.client_only else "HTTPS吞吐"] = (skipped("只读巡检") if args.read_only else
              result("ok", 下载中位_Mbps=286.4, 上传中位_Mbps=75.8, 空载TCP延迟_ms=17.3, 负载中TCP延迟中位_ms=28.6))
+        if args.deep:
+            net["直连HTTPS吞吐" if args.client_only else "HTTPS吞吐"].update(
+                计划轮数=5, 下载速率分布_Mbps=distribution([252.4, 260.8, 286.4, 289.3, 306.7]),
+                上传速率分布_Mbps=distribution([69.1, 72.8, 75.8, 76.1, 80.1]))
     if selected & {"iperf-tcp", "iperf-udp"}:
         net["持续双向与UDP" if args.client_only else "iperf3吞吐"] = skipped("只读巡检") if args.read_only else {
             "TCP": [result("ok", 方向="本端→测速端", 接收端_Mbps=273.8, TCP重传=4),
@@ -3007,6 +3301,12 @@ def status_text(row):
     return STATUS_ZH.get(state, state) if state else "—"
 
 
+def sample_range(row, unit):
+    if not row.get("样本数"):
+        return "—"
+    return f"{row['最小']:g}–{row['最大']:g}{unit}"
+
+
 def render_hardware(view, report, summary_only):
     system = report.get("系统概况")
     if system:
@@ -3030,22 +3330,68 @@ def render_hardware(view, report, summary_only):
     local = report.get("CPU与内存基准", {})
     disk = report.get("磁盘基准", {})
     pressure = report.get("本机测试阶段资源争抢", {})
-    rows = [(label, measure(local[key], " MiB/s")) for key, label in (
+    rows = [(label, measure(local[key], " MiB/s"), local.get("轮间分布", {}).get(key, {})) for key, label in (
         ("CPU单线程_SHA256_MiB_s", "CPU 单线程 SHA-256"), ("CPU并行_SHA256_MiB_s", "CPU 并行 SHA-256"),
-        ("内存复制_MiB_s", "内存复制")) if local.get(key) is not None]
-    if disk.get("status") == "ok":
-        rows.extend((("磁盘顺序读", measure(disk.get("顺序读取_MiB_s"), " MiB/s")),
-                     ("磁盘顺序写（含同步）", measure(disk.get("顺序写入含同步_MiB_s"), " MiB/s"))))
+        ("CPU并行_DEFLATE_MiB_s", "CPU 并行 DEFLATE"), ("内存复制_MiB_s", "内存复制")) if local.get(key) is not None]
+    if disk.get("status") in ("ok", "partial"):
+        rows.extend((label, measure(disk.get(key), " MiB/s"), disk.get("轮间分布", {}).get(key, {})) for key, label in (
+            ("顺序读取_MiB_s", "磁盘顺序读"), ("顺序写入含同步_MiB_s", "磁盘顺序写（含同步）")))
         if not summary_only:
             random_io = disk.get("随机4KiB_单队列", {})
-            rows.extend((("磁盘 4 KiB 随机读", measure(random_io.get("读取_IOPS"), " IOPS")),
-                         ("磁盘 4 KiB 随机写（含末尾同步）", measure(random_io.get("写入含末尾同步_IOPS"), " IOPS")),
-                         ("4 KiB 写入并同步 P95", measure(disk.get("单次4KiB写入加fsync延迟_ms", {}).get("P95"), " ms"))))
+            rows.extend((("磁盘 4 KiB 随机读", measure(random_io.get("读取_IOPS"), " IOPS"), {}),
+                         ("磁盘 4 KiB 随机写（含末尾同步）", measure(random_io.get("写入含末尾同步_IOPS"), " IOPS"), {}),
+                         ("4 KiB 写入并同步 P95", measure(disk.get("单次4KiB写入加fsync延迟_ms", {}).get("P95"), " ms"), {})))
     if pressure.get("CPU被宿主机抢占百分比") is not None:
-        rows.append(("测试期间 CPU 被宿主机抢占", measure(pressure["CPU被宿主机抢占百分比"], "%")))
+        rows.append(("测试期间 CPU 被宿主机抢占", measure(pressure["CPU被宿主机抢占百分比"], "%"), {}))
     if rows:
         view.section("本机性能")
-        view.table(("指标", "实测数值"), [row for row in rows if row[1] != "—"])
+        if any(stats for _, _, stats in rows):
+            view.table(("指标", "数值／中位", "轮数", "轮间范围 MiB/s"), [
+                (label, value, stats.get("样本数"), sample_range(stats, "")) for label, value, stats in rows if value != "—"])
+        else:
+            view.table(("指标", "实测数值"), [(label, value) for label, value, _ in rows if value != "—"])
+    direct = disk.get("直接随机IO")
+    if direct:
+        view.section("磁盘直接 I/O")
+        view.table(("块大小", "随机读", "随机写", "读 P95", "写 P95"), [
+            (f"{row['块_KiB']} KiB", measure(row.get("读_MiB_s"), " MiB/s"), measure(row.get("写_MiB_s"), " MiB/s"),
+             measure(row.get("读调用延迟_ms", {}).get("P95"), " ms"),
+             measure(row.get("写调用延迟_ms", {}).get("P95"), " ms")) for row in direct.get("数据", [])])
+        if direct.get("原因"):
+            view.note(direct["原因"])
+        if direct.get("数据"):
+            view.note("单轮分块结果。P95 至少需要 20 个样本，写入速率包含批末同步。")
+
+
+def render_health(view, report, net, summary_only):
+    local = report.get("系统健康", {})
+    baseline = report.get("空载资源观测", {})
+    loaded = report.get("本机测试阶段资源争抢", {})
+    network_load = net.get("测速阶段资源争抢", {})
+    if not (local or baseline or network_load or loaded):
+        return
+    view.section("资源与系统健康")
+    if local:
+        limits = local.get("资源限制", {})
+        clock = local.get("时钟同步", {})
+        clock_value = as_list(clock.get("输出"))
+        view.table(("项目", "观测"), [
+            ("cgroup CPU 配额", measure(limits.get("CPU配额_核"), " 核")),
+            ("cgroup 内存余量", measure(limits.get("内存余量_MiB"), " MiB")),
+            ("系统 OOM 终止累计", local.get("系统OOM终止总数")),
+            ("当前 cgroup OOM 终止累计", local.get("当前cgroup内存事件", {}).get("oom_kill")),
+            ("磁盘可用 inode", local.get("磁盘inode", {}).get("当前用户可用inode数")),
+            ("时钟同步", {"yes": "已同步", "no": "未同步"}.get(clock_value[0], "未知") if clock_value else status_text(clock)),
+        ])
+        if not summary_only:
+            view.table(("接口", "接收错误", "接收丢弃", "发送错误", "发送丢弃"), [
+                (interface, row.get("接收错误"), row.get("接收丢弃"), row.get("发送错误"), row.get("发送丢弃"))
+                for interface, row in local.get("接口错误和丢弃累计计数", {}).items()])
+    view.table(("采样阶段", "时长", "CPU 抢占", "I/O 等待", "PSI I/O"), [
+        (label, measure(row.get("采样窗口_秒"), " s"), measure(row.get("CPU被宿主机抢占百分比"), "%"),
+         measure(row.get("等待IO百分比"), "%"), measure(row.get("PSI阻塞百分比", {}).get("io.some"), "%"))
+        for label, row in (("空载", baseline), ("本机基准", loaded), ("网络吞吐", network_load))
+        if row.get("status") == "ok"])
 
 
 def render_ip(view, net, summary_only):
@@ -3085,10 +3431,12 @@ def render_banks(view, bank, summary_only):
     view.note("匿名访问风险  " + "  /  ".join(f"{label} {counts[level]}" for level, label in BANK_RISK_LABELS.items()))
     states = {"challenge": "遇到验证页", "denied": "拒绝访问", "rate_limited": "请求限速",
               "tls_error": "TLS 失败", "maintenance": "维护或服务暂不可用"}
-    rows = []
+    rows, reasons = [], {}
     for site in sites:
         risk = site["匿名访问风险"]
         page = site[risk["评估入口"]]
+        if page.get("原因"):
+            reasons[page["原因"]] = None
         home = site.get("公开官网", {})
         browser = site.get("浏览器渲染", {})
         state = page["status"]
@@ -3109,33 +3457,62 @@ def render_banks(view, bank, summary_only):
         rows.append((site["银行"], home.get("HTTP") if home.get("HTTP") is not None else status_text(home),
                      page.get("HTTP"), risk["等级"], observation))
     view.table(("银行", "官网", "入口", "风险", "入口观测"), rows)
+    if not summary_only:
+        for reason in reasons:
+            view.note(f"入口观测受限 · {reason}")
     view.note("风险级别对应本次匿名入口观测。账户登录、交易和设备风控仍未知。")
 
 
-def render_network(view, net):
+def render_network(view, net, summary_only):
     routes = net.get("延迟及回程", {}).get("样本", [])
     if routes:
         view.section("回程与延迟")
-        view.table(("测点", "中位延迟", "丢包", "结果"), [
-            (row["目标"], measure(ping.get("中位_ms"), " ms"), measure(ping.get("丢包百分比"), "%"),
-             status_text(ping)) for row in routes for ping in [row.get("ICMP", row)]])
+        expanded = not summary_only and any(row.get("ICMP", {}).get("发出", 0) >= 20 for row in routes)
+        headers = ("测点", "中位延迟", "丢包", "P95", "相邻波动", "收到/发出") if expanded else ("测点", "中位延迟", "丢包", "结果")
+        rows = []
+        for row in routes:
+            ping = row.get("ICMP", row)
+            main = (row["目标"], measure(ping.get("中位_ms"), " ms"), measure(ping.get("丢包百分比"), "%"))
+            if expanded:
+                packet_count = f"{ping['收到']}/{ping['发出']}" if "收到" in ping else status_text(ping)
+                rows.append(main + (measure(ping.get("RTT分布_ms", {}).get("P95"), " ms"),
+                                    measure(ping.get("相邻RTT差绝对值均值_ms"), " ms"), packet_count))
+            else:
+                rows.append(main + (status_text(ping),))
+        view.table(headers, rows)
     speed = net.get("HTTPS吞吐", net.get("直连HTTPS吞吐", {}))
     iperf = net.get("iperf3吞吐", net.get("持续双向与UDP", {}))
-    tcp = as_list(iperf.get("TCP"))
-    udp = as_list(iperf.get("UDP"))
-    if speed.get("status") not in (None, "skipped") or tcp or udp:
+    iperf_sites = [site for site in (iperf, *iperf.get("其他测点", [])) if as_list(site.get("TCP")) or as_list(site.get("UDP"))]
+    if speed.get("status") not in (None, "skipped") or iperf_sites:
         view.section("网络吞吐")
         if speed.get("status") not in (None, "skipped"):
             view.table(("测点", "下载", "上传", "结果"), [
                 (speed.get("端点", "Cloudflare HTTPS"), measure(speed.get("下载中位_Mbps"), " Mbps"),
                  measure(speed.get("上传中位_Mbps"), " Mbps"), status_text(speed))])
-        if tcp:
+            rounds = speed.get("计划轮数", 1)
+            if rounds > 1:
+                view.table(("方向", "成功/计划", "速率范围 Mbps"), [
+                    (label, f"{stats.get('样本数', 0)}/{rounds}", sample_range(stats, ""))
+                    for key, label in (("下载速率分布_Mbps", "下载"), ("上传速率分布_Mbps", "上传"))
+                    for stats in [speed.get(key, {})]])
+            if not summary_only and speed["status"] != "ok":
+                for reason in dict.fromkeys(row["原因"] for direction in ("下载", "上传") for row in speed.get(direction, [])
+                                             if row.get("原因")):
+                    view.note(f"吞吐测点受限 · {reason}")
+        for site in iperf_sites:
+            if site.get("目标"):
+                view.note(f"{site.get('测点', 'iperf3')} · {site['目标']}")
+            tcp, udp = as_list(site.get("TCP")), as_list(site.get("UDP"))
             view.table(("iperf3 TCP", "接收速率", "重传", "结果"), [
                 (row["方向"], measure(row.get("接收端_Mbps"), " Mbps"), row.get("TCP重传"), status_text(row)) for row in tcp])
-        if udp:
             view.table(("iperf3 UDP", "负载 B", "丢包", "抖动", "结果"), [
                 (row["方向"], row.get("报文负载字节"), measure(row.get("UDP丢包百分比"), "%"),
                  measure(row.get("UDP抖动_ms"), " ms"), status_text(row)) for row in udp])
+            if not summary_only:
+                view.table(("TCP 延迟对照", "负载 P95 增量", "负载中位增量"), [
+                    (row["方向"], measure(latency.get("相比空载_P95增加_ms"), " ms"),
+                     measure(latency.get("相比空载_中位增加_ms"), " ms"))
+                    for row in tcp for latency in [row.get("负载中TCP延迟", {})] if latency.get("status") == "ok"])
     sites = net.get("公开服务", [])
     if sites:
         view.section("公开网站")
@@ -3143,9 +3520,28 @@ def render_network(view, net):
     dns = net.get("DNS", {})
     if dns:
         view.section("DNS 解析")
-        view.table(("查询方式", "耗时", "结果"), [
-            (name.replace("_", " "), measure(row.get("耗时_ms"), " ms"), status_text(row))
+        view.table(("查询方式", "中位耗时", "成功/计划", "结果"), [
+            (name.replace("_", " "), measure(row.get("耗时分布_ms", {}).get("中位", row.get("耗时_ms")), " ms"),
+             f"{row['成功轮数']}/{row['计划轮数']}" if "计划轮数" in row else None, status_text(row))
             for name, row in dns.items() if isinstance(row, dict)])
+    stability = net.get("HTTPS稳定性", {}).get("测点", [])
+    if stability:
+        view.section("HTTPS 稳定性")
+        view.table(("测点", "地址族", "成功/计划", "端到端中位", "端到端范围", "结果"), [
+            (row["测点"], row["地址族"], f"{row['成功HTTP次数']}/{row['计划次数']}", measure(timing.get("中位"), " ms"),
+             sample_range(timing, " ms"), status_text(row)) for row in stability
+            for timing in [row.get("时延分布", {}).get("端到端_ms", {})]])
+        if not summary_only:
+            for row in stability:
+                observed = [f"{status_text(result(key))} {value} 次" for key, value in row.get("失败阶段", {}).items()]
+                observed += [f"HTTP {key} × {value}" for key, value in row.get("HTTP状态", {}).items()]
+                observed.extend(row.get("失败原因", []))
+                if row.get("最早证书到期_UTC"):
+                    observed.append("证书到期 " + row["最早证书到期_UTC"][:10] + " UTC")
+                if row["尝试次数"] < row["计划次数"]:
+                    observed.append(f"实际尝试 {row['尝试次数']} 次")
+                if observed:
+                    view.note(f"{row['测点']} {row['地址族']} · " + " / ".join(observed))
 
 
 def render_cloudflare(view, cloudflare):
@@ -3201,6 +3597,8 @@ def render(report, as_json, summary_only=False, show_details=False):
     mode = report["网络模式"]
     if report["运行保护"].get("只读巡检"):
         mode += "  ·  只读巡检"
+    elif report["运行保护"].get("深度测试"):
+        mode += "  ·  深度测试"
     view.note(mode)
     selected = [row for row in report["项目结果"] if row["status"] != "not_selected"]
     counts = Counter(row["status"] for row in selected)
@@ -3208,12 +3606,13 @@ def render(report, as_json, summary_only=False, show_details=False):
     view.note(f"项目汇总  已选 {len(selected)}  ·  {results}  ·  耗时 {report['耗时_秒']:g} 秒")
     net = report["网络"]
     render_hardware(view, report, summary_only)
+    render_health(view, report, net, summary_only)
     render_ip(view, net, summary_only)
     if "银行" in net:
         render_banks(view, net["银行"], summary_only)
     if "Cloudflare" in net:
         render_cloudflare(view, net["Cloudflare"])
-    render_network(view, net)
+    render_network(view, net, summary_only)
     render_connections(view, net)
     exceptions = [(row["项目"], status_text(row), row.get("原因")) for row in selected if row["status"] != "ok"]
     if exceptions:
@@ -3268,8 +3667,26 @@ def global_ip_arg(value):
     return address
 
 
+class DiagnosticsParser(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None):
+        options = super().parse_args(args, namespace)
+        defaults = (
+            ("disk_mib", 32, 128), ("bench_seconds", 1, 25), ("net_mib", 16, 32), ("net_samples", 1, 5),
+            ("ping_count", 6, 30), ("iperf_seconds", 30, 60), ("iperf_mbps", 300, 50), ("stability_samples", 3, 8),
+        )
+        for key, quick, deep in defaults:
+            if getattr(options, key) is None:
+                setattr(options, key, deep if options.deep else quick)
+        options.local_rounds = 3 if options.deep else 1
+        options.direct_io = options.deep
+        options.dns_rounds = 5 if options.deep else 1
+        if len(options.iperf_peer) > 2 or len(options.https_target) > 4:
+            self.error("最多追加 2 个 iperf3 测点和 4 个 HTTPS 测点")
+        return options
+
+
 def parser():
-    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli = DiagnosticsParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--offline", action="store_true", help="只运行本机检测，便于离线巡检")
     mode.add_argument("--ip-only", action="store_true", help="仅核对出口、IP归属、代理与信誉，不做银行和性能测试")
@@ -3284,23 +3701,28 @@ def parser():
     detail = cli.add_mutually_exclusive_group()
     detail.add_argument("--summary", action="store_true", help="只输出分区表格和主要结论")
     detail.add_argument("--details", action="store_true", help="在分区报告后追加完整观测明细")
-    cli.add_argument("--read-only", action="store_true", help="跳过所有主动性能负载和浏览器，保留轻量巡检")
+    depth = cli.add_mutually_exclusive_group()
+    depth.add_argument("--read-only", action="store_true", help="跳过主动性能负载和浏览器，保留轻量巡检")
+    depth.add_argument("--deep", action="store_true", help="启用多轮本机性能、直接 I/O 和网络稳定性检测")
     cli.add_argument("--json", action="store_true", help="报告以 JSON 输出到 stdout")
     cli.add_argument("--disk-dir", type=Path, default=Path.cwd(), help="匿名磁盘基准的挂载目录，默认当前目录")
-    cli.add_argument("--disk-mib", type=bounded_int(0, 1024), default=32, help="磁盘数据量 MiB，默认 32，0 跳过")
-    cli.add_argument("--bench-seconds", type=bounded_int(0, 10), default=1, help="CPU/内存每轮秒数，0 跳过")
+    cli.add_argument("--disk-mib", type=bounded_int(0, 1024), help="每轮匿名磁盘数据量 MiB，普通 32，深度 128，0 跳过")
+    cli.add_argument("--bench-seconds", type=bounded_int(0, 30), help="每项 CPU/内存负载秒数，普通 1，深度 25，0 跳过")
     cli.add_argument("--family", choices=FAMILIES, default="auto", help="公网请求地址族，默认 auto")
     cli.add_argument("--skip-spamhaus-drop", action="store_true",
                      help="跳过 DROP 和 ASN-DROP 下载，适合一小时内重复诊断；仍查询 ZEN")
-    cli.add_argument("--net-mib", type=bounded_int(0, 95), default=16, help="每轮 HTTPS 下载 MiB，默认 16，上传最多 8 MiB，0 跳过")
-    cli.add_argument("--net-samples", type=bounded_int(1, 3), default=1, help="HTTPS 吞吐轮数，默认 1")
-    cli.add_argument("--ping-count", type=bounded_int(2, 12), default=6, help="每个目标的 ICMP 样本数")
+    cli.add_argument("--net-mib", type=bounded_int(0, 95), help="每轮 HTTPS 下载 MiB，普通 16，深度 32，上传最多 8 MiB，0 跳过")
+    cli.add_argument("--net-samples", type=bounded_int(1, 5), help="HTTPS 吞吐轮数，普通 1，深度 5")
+    cli.add_argument("--ping-count", type=bounded_int(2, 60), help="每个目标的 ICMP 样本数，普通 6，深度 30")
     china_routes = cli.add_mutually_exclusive_group()
     china_routes.add_argument("--china-routes", action="store_true", default=None,
                               help="测至广东电信、联通、移动样本，IPv4 可用的模式下默认开启")
     china_routes.add_argument("--no-china-routes", dest="china_routes", action="store_false", help="跳过广东三网回程")
     cli.add_argument("--route", action="append", default=[], type=lambda s: named_destination(s, net_host),
                      metavar="名称=IP或域名", help="追加回程目标，可重复")
+    cli.add_argument("--https-target", action="append", default=[], type=lambda s: named_destination(s, bank_destination),
+                     metavar="名称=https://站点", help="追加 HTTPS 稳定性测点，最多 4 个")
+    cli.add_argument("--stability-samples", type=bounded_int(2, 20), help="每地址族每站点的 HTTPS 样本数，普通 3，深度 8")
     cli.add_argument("--bank-region", choices=("all", "us", "hk", "cn", "none"), default="all",
                      help="银行默认组，美港中大陆，可选 none")
     cli.add_argument("--bank", action="append", default=[], type=lambda s: named_destination(s, bank_destination),
@@ -3310,9 +3732,11 @@ def parser():
     bank_browser.add_argument("--no-bank-browser", action="store_true", dest="browser_forbidden", help="即使项目被选中也跳过渲染")
     cli.add_argument("--smtp-host", type=net_host, help="指定自己的邮件服务器，检查 TCP/25 出站")
     cli.add_argument("--iperf-host", type=net_host, help="指定有权限的现有 iperf3 服务，双向 TCP 和限速 UDP")
+    cli.add_argument("--iperf-peer", action="append", default=[], type=lambda s: named_destination(s, net_host),
+                     metavar="名称=主机", help="追加已获授权的 iperf3 测点，最多 2 个，使用相同 --iperf-port")
     cli.add_argument("--iperf-port", type=bounded_int(1, 65535), default=5201, help="iperf3 服务端口")
-    cli.add_argument("--iperf-seconds", type=bounded_int(5, 120), default=30, help="iperf3 每方向秒数，默认 30")
-    cli.add_argument("--iperf-mbps", type=bounded_int(1, 2500), default=300, help="TCP 测试目标限速，默认 300 Mbps")
+    cli.add_argument("--iperf-seconds", type=bounded_int(5, 120), help="iperf3 每方向秒数，普通 30，深度 60")
+    cli.add_argument("--iperf-mbps", type=bounded_int(1, 2500), help="TCP 目标限速 Mbps，普通 300，深度 50")
     cli.add_argument("--udp-mbps", type=bounded_int(0, 100), default=5, help="UDP 测试目标限速，默认 5 Mbps，0 跳过")
     cli.add_argument("--latency-host", type=net_host, help="iperf3 期间独立的 TCP 延迟测点，默认 speed.cloudflare.com")
     cli.add_argument("--latency-port", type=bounded_int(1, 65535), default=443, help="延迟测点的现有 TCP 端口")
@@ -3696,7 +4120,7 @@ def smoke_menu(check):
     dns_args = parser().parse_args(["--tests", "dns"])
     with patch.dict(globals(), inventory=unexpected, disk_benchmark=unexpected, ip_report=unexpected,
                     bank_section=unexpected, cloudflare_report=unexpected, speed_report=unexpected,
-                    dns_report=lambda _family: {"系统DNS": result("ok")}):
+                    dns_report=lambda _family, _rounds: {"系统DNS": result("ok")}):
         report = make_report(dns_args)
     check(set(report["网络"]), {"DNS"})
     check([row["参数名"] for row in report["项目结果"] if row["status"] != "not_selected"], ["dns"])
@@ -3752,6 +4176,41 @@ def smoke_menu(check):
         render(report, as_json=True)
     check(json.loads(capture.getvalue())["运行保护"]["说明"].startswith("演示不联网"), True)
     print("菜单冒烟通过  多选、范围、排除、取消、模式隔离、选择后只执行对应项目，以及零实测演示。")
+
+
+def smoke_deep(check):
+    from unittest.mock import patch
+
+    deep = parser().parse_args(["--deep", "--bench-seconds", "0", "--ping-count", "21", "--iperf-peer", "边缘=127.0.0.1"])
+    check((deep.local_rounds, deep.bench_seconds, deep.disk_mib, deep.net_samples, deep.ping_count), (3, 0, 128, 5, 21))
+    check({"health", "stability"} <= default_projects(deep), True)
+    safe, _ = protected_options(deep, 90)
+    check((safe.local_rounds, safe.direct_io, safe.disk_mib, safe.net_mib, safe.iperf_peer), (1, False, 0, 0, []))
+    check({"health", "stability"} & default_projects(parser().parse_args([])), set())
+    with patch.dict(globals(), available_memory_mib=lambda _: 1024, cgroup_limits=lambda: {}):
+        observations = iter([result("ok", speed=10), result("unavailable"), result("ok", speed=30)])
+        series = repeated_local(deep, "fixture", lambda: next(observations), ("speed",), True)
+    check((series["status"], len(series["轮次"]), series["speed"], series["轮间分布"]["speed"]["样本数"]),
+          ("partial", 3, 20, 2))
+    measurements = iter([result("ok", HTTP=204, TLS_ms=1), result("tls_error"), result("ok", HTTP=403, TLS_ms=2)])
+    with patch.object(time, "sleep"):
+        probe = stability_sample(("Fixture", "https://example.com/", "IPv6", socket.AF_INET6), 3,
+                                 request=lambda *_a, **_k: (next(measurements), {}, b""))
+    check((probe["status"], probe["成功HTTP次数"], probe["取得HTTP次数"], probe["HTTP状态"], probe["失败阶段"]),
+          ("partial", 1, 2, {"204": 1, "403": 1}, {"tls_error": 1}))
+    response = lambda args, _family: result("ok", 目标=args.iperf_host, TCP=[result("ok")])
+    with patch.dict(globals(), iperf_report=response):
+        multiple = iperf_targets(parser().parse_args(["--iperf-host", "192.0.2.1", "--iperf-peer", "备用=192.0.2.2"]), socket.AF_INET)
+    check((multiple["目标"], multiple["其他测点"][0]["测点"], multiple["其他测点"][0]["目标"]),
+          ("192.0.2.1", "备用", "192.0.2.2"))
+    example = make_report(parser().parse_args(["--deep", "--demo"]))
+    with redirect_stdout(io.StringIO()) as capture:
+        render(example, as_json=False)
+    formatted = capture.getvalue()
+    for snippet in ("深度测试", "磁盘直接 I/O", "1024 KiB", "接口", "证书到期", "7/8", "成功/计划"):
+        check(snippet in formatted, True)
+    check(max(map(text_width, formatted.splitlines())) <= 80, True)
+    print("深度冒烟通过  预设与覆盖、降载保护、部分成功聚合、HTTPS 失败分层、多测点和终端排版。")
 
 
 def smoke_test(live=False, live_request=https_request):
@@ -3841,6 +4300,7 @@ def smoke_test(live=False, live_request=https_request):
     smoke_ip_quality(check, live, live_request)
     smoke_extended(check)
     smoke_menu(check)
+    smoke_deep(check)
     configs = parser().parse_args(["--offline", "--disk-mib", "1", "--bench-seconds", "1"])
     check(configs.china_routes, None)
     before = set(configs.disk_dir.iterdir())
@@ -3894,6 +4354,7 @@ def main():
         cli.error("--disk-dir 必须指向现有目录")
     if not args.json and not args.demo:
         print("正在采集 VPS 诊断数据，报告完成后一次输出。", file=sys.stderr, flush=True)
+    args.show_progress = args.deep and not args.demo and not args.json
     render(make_report(args), args.json, summary_only=args.summary, show_details=args.details)
     return 0
 
