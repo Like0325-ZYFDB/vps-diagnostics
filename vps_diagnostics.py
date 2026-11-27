@@ -5,6 +5,7 @@
   python3 -B vps_diagnostics.py
   python3 -B vps_diagnostics.py --read-only
   python3 -B vps_diagnostics.py --deep --menu
+  python3 -B vps_diagnostics.py --deep --html > vps-report.html
   python3 -B vps_diagnostics.py --menu
   python3 -B vps_diagnostics.py --tests ip,dns,banks,cf-edge
   python3 -B vps_diagnostics.py --demo
@@ -35,6 +36,7 @@ import errno
 import gzip
 import hashlib
 import http.client
+from html import escape
 from html.parser import HTMLParser
 import io
 import ipaddress
@@ -62,7 +64,7 @@ from urllib.parse import parse_qs, urljoin, urlencode, urlsplit
 import zlib
 
 
-VERSION = "1.9.0"
+VERSION = "2.0.0"
 MIB = 1024 ** 2
 NET_TIMEOUT = 8
 PAGE_LIMIT = 64 * 1024
@@ -3832,8 +3834,9 @@ def wrap_cell(text, width):
 
 
 class TextReport:
-    def __init__(self):
-        terminal = sys.stdout.isatty()
+    def __init__(self, stream=None):
+        self.stream = sys.stdout if stream is None else stream
+        terminal = self.stream.isatty()
         self.width = max(40, min(100, shutil.get_terminal_size().columns)) if terminal else 80
         self.color = terminal and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
 
@@ -3842,11 +3845,11 @@ class TextReport:
 
     def section(self, title):
         divider = "─" * (self.width - text_width(title) - 4)
-        print("\n" + self.style(f"── {title} {divider}", "1;36"))
+        print("\n" + self.style(f"── {title} {divider}", "1;36"), file=self.stream)
 
     def note(self, text):
         for line in wrap_cell(clean(text, 1000), self.width - 2):
-            print("  " + line)
+            print("  " + line, file=self.stream)
 
     def table(self, headers, rows):
         rows = [tuple(clean(value) if value is not None else "—" for value in row) for row in rows]
@@ -3868,7 +3871,7 @@ class TextReport:
                     text = lines[line_index] if line_index < len(lines) else ""
                     parts.append(self.style(text, "1" if index == 0 else colors.get(value)) +
                                  " " * (width - text_width(text)))
-                print("  " + "  ".join(parts).rstrip())
+                print("  " + "  ".join(parts).rstrip(), file=self.stream)
 
 
 def measure(value, unit):
@@ -4580,15 +4583,15 @@ def plain_project(key, report, project):
 
 
 class LiveReport:
-    def __init__(self, args):
-        self.args, self.view = args, TextReport()
+    def __init__(self, args, stream=None):
+        self.args, self.view = args, TextReport(stream)
         self.lock = threading.Lock()
         self.running, self.completed = {}, {}
         self.total = len(args.selected_projects)
         title = "模拟演示" if args.demo else "深度检测" if args.deep else "只读巡检" if args.read_only else "普通检测"
-        print(self.view.style(f"VPS 体检 v{VERSION}  ·  {title}", "1;36"), flush=True)
+        print(self.view.style(f"VPS 体检 v{VERSION}  ·  {title}", "1;36"), file=self.view.stream)
         self.view.note(f"已选 {self.total} 项。每项测完立刻显示结果。")
-        sys.stdout.flush()
+        self.view.stream.flush()
 
     def progress(self):
         done = len(self.completed)
@@ -4598,14 +4601,14 @@ class LiveReport:
     def message(self, text):
         with self.lock:
             self.view.note(text)
-            sys.stdout.flush()
+            self.view.stream.flush()
 
     def begin(self, key):
         with self.lock:
             if key in self.args.selected_projects and key not in self.running and key not in self.completed:
                 self.running[key] = time.monotonic()
                 self.view.note(f"{self.progress()}  正在测 · {PLAIN_NAMES[key]}")
-                sys.stdout.flush()
+                self.view.stream.flush()
 
     def finish(self, key, data):
         with self.lock:
@@ -4615,7 +4618,8 @@ class LiveReport:
             state, summary, rows, scoped = plain_project(key, data, project)
             self.completed[key] = state
             started = self.running.pop(key, None)
-            print(f"\n{self.progress()}  {self.view.style(PLAIN_LABELS[state], PLAIN_COLORS[state])} · {PLAIN_NAMES[key]}")
+            print(f"\n{self.progress()}  {self.view.style(PLAIN_LABELS[state], PLAIN_COLORS[state])} · {PLAIN_NAMES[key]}",
+                  file=self.view.stream)
             self.view.note(summary)
             if not self.args.summary:
                 for name, outcome, text in rows:
@@ -4624,7 +4628,7 @@ class LiveReport:
                 self.view.note("本项有请求用备用公共 DNS 取得地址。")
             if started is not None and not self.args.demo and (elapsed := time.monotonic() - started) >= 5:
                 self.view.note(f"本项耗时 {elapsed:.0f} 秒")
-            sys.stdout.flush()
+            self.view.stream.flush()
 
     def close(self, report):
         for key in PROJECT_NAMES:
@@ -4638,7 +4642,428 @@ class LiveReport:
         attention = [PLAIN_NAMES[key] for key, state in self.completed.items() if state in ("limited", "unknown")]
         if attention:
             self.view.note("需留意 · " + "、".join(attention))
-        sys.stdout.flush()
+        self.view.stream.flush()
+
+
+REPORT_STYLE = """
+:root{color-scheme:dark;--page:#0b111c;--panel:#131d2c;--panel-soft:#182438;--line:#2a3a52;
+--text:#edf3fb;--muted:#a8b8ce;--accent:#77ddca;--blue:#98baff;--green:#81e4ae;--amber:#ffd183;--grey:#bcc8da}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--page);color:var(--text);font:16px/1.65 system-ui,"Microsoft YaHei","PingFang SC",sans-serif}
+body:has(:target){scroll-padding-top:82px}
+a{color:var(--accent)}
+button,summary{font:inherit}
+a:focus-visible,summary:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+.report{width:min(1080px,calc(100% - 48px));margin:0 auto;padding:32px 0 52px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:18px;color:var(--muted);font-size:14px}
+.top strong{color:var(--text);font-size:16px}
+.hero{border:1px solid var(--line);border-radius:20px;background:linear-gradient(125deg,#1b2d45,#141e2f 58%,#122c30);padding:30px}
+.hero-row{display:flex;justify-content:space-between;align-items:flex-start;gap:24px}
+.hero h1{margin:7px 0 6px;font-size:clamp(28px,4.5vw,48px);letter-spacing:-.035em;line-height:1.14}
+.hero p{margin:0;color:#c5d1e3}
+.badge{display:inline-block;border:1px solid currentColor;border-radius:6px;padding:1px 8px;font-weight:650;font-size:.83rem;white-space:nowrap}
+.badge.ok{color:var(--green);background:#123129}
+.badge.limited{color:var(--amber);background:#362a17}
+.badge.unknown,.badge.skipped{color:var(--grey);background:#243044}
+.badge.read{color:#bbd2ff;background:#203454}
+.actions{min-width:114px;text-align:right}
+.actions button{border:1px solid #6b8d9a;background:#172c37;color:#defaf2;cursor:pointer;
+padding:8px 12px;border-radius:9px;white-space:nowrap;font-weight:620}
+.actions button:hover{background:#264755}
+.actions output{display:block;max-width:150px;color:var(--muted);font-size:13px;margin-top:6px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 220px),1fr));gap:12px;margin-top:21px}
+.metric{min-width:0;border-radius:12px;border:1px solid #37516a;background:#111c2bb8;padding:14px 15px}
+.metric small{color:#aebfd6;font-size:14px}
+.metric strong{display:block;margin:3px 0;font-size:clamp(17px,2.25vw,24px);line-height:1.3;font-weight:720;overflow-wrap:anywhere}
+.metric span{display:block;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.copybox{margin-top:14px}
+.copybox textarea{width:100%;min-height:110px;font:inherit;color:var(--text);background:var(--page);border:1px solid var(--line);padding:10px}
+.toc{display:flex;gap:5px;position:sticky;top:0;z-index:2;background:var(--page);padding:11px 0;margin:12px 0;overflow-x:auto}
+.toc a{white-space:nowrap;text-decoration:none;color:var(--text);background:#162335;border:1px solid var(--line);padding:5px 11px;border-radius:7px;font-size:14px}
+.toc a:hover{color:var(--accent);border-color:var(--accent)}
+.panel{border:1px solid var(--line);border-radius:14px;background:var(--panel);margin:16px 0;padding:21px 24px;scroll-margin-top:66px;min-width:0}
+.panel:target{border-color:var(--accent)}
+h2,h3,h4{line-height:1.35}
+h2{font-size:23px;margin:0 0 7px}
+h3{font-size:17px;margin:16px 0 8px}
+h4{font-size:15px;margin:14px 0 6px}
+.why,.note,.panel .empty{margin:4px 0 12px;color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.findings{padding:0;margin:8px 0 0;list-style:none}
+.findings li{padding:8px 0;display:grid;grid-template-columns:max-content 1fr;gap:10px;align-items:baseline}
+.findings li+li{border-top:1px solid var(--line)}
+.findings strong{padding-right:5px}
+.table-wrap{width:100%;overflow-x:auto;margin:9px 0 12px}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:left;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;vertical-align:top;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+thead th{background:var(--panel-soft);color:#cfdbed;font-weight:650;white-space:nowrap}
+tbody th{font-weight:620}
+tbody tr:hover{background:#182539}
+tbody td .badge{font-size:.79rem}
+.route-meter{min-width:138px;display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;white-space:nowrap}
+.route-meter i{height:7px;border-radius:6px;background:#283c55;overflow:hidden}
+.route-meter b{display:block;height:100%;width:var(--length);border-radius:6px;background:var(--accent)}
+details{border:1px solid var(--line);border-radius:9px;background:#101927;margin-top:10px}
+summary{cursor:pointer;padding:8px 11px;color:var(--blue);font-weight:620;font-size:14px}
+.details-body{padding:2px 10px 10px}
+footer{color:var(--muted);font-size:13px;margin-top:20px;overflow-wrap:anywhere}
+@media(max-width:640px){
+ .report{width:calc(100% - 24px);padding-top:18px}.top{font-size:12px}
+ .hero{padding:17px}.hero-row{display:block}.actions{text-align:left;margin-top:12px}.actions output{max-width:none}
+ .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:14px}.metric{padding:10px}
+ .panel{padding:14px 12px;scroll-margin-top:12px}
+ .toc{margin:7px 0;padding:8px 0;position:static;flex-wrap:wrap;overflow:visible}
+ .toc a{padding:4px 8px}.table-wrap th,.table-wrap td{padding:7px 8px}
+}
+@media(max-width:360px){.metrics{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media print{
+ :root{color-scheme:light;--page:white;--panel:white;--panel-soft:#f0f4f9;--line:#a7b2c0;--text:#182233;--muted:#344459;--accent:#166557;--blue:#24416d}
+ .report{width:100%;padding:0}.toc,.actions,.copybox{display:none}.hero,.metric,details,tbody tr:hover{background:white}
+ .hero p,.metric small,thead th{color:var(--muted)}.badge.ok,.badge.limited,.badge.unknown,.badge.skipped,.badge.read{color:#222;background:white}
+ h2{break-after:avoid}tr{break-inside:avoid}
+}
+"""
+
+REPORT_COPY_SCRIPT = """
+const button = document.querySelector("#copy-summary");
+const field = document.querySelector("#summary-text");
+const feedback = document.querySelector("#copy-feedback");
+button.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(field.value);
+    feedback.textContent = "已复制";
+  } catch {
+    field.closest("details").hidden = false;
+    field.closest("details").open = true;
+    field.focus();
+    field.select();
+    feedback.textContent = "已选中摘要，可复制";
+  }
+});
+"""
+
+REPORT_IPV6 = re.compile(r"(?<![\w:])(?:[0-9a-fA-F]{0,4}:){2,}[0-9a-fA-F:.]*(?:%[\w.-]+)?")
+REPORT_IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?!\d|\.\d)")
+
+
+def mask_report_ips(value):
+    def replace_ip(match):
+        token = match[0]
+        base = token.rstrip(".")
+        try:
+            address = ipaddress.ip_address(base.split("%", 1)[0])
+        except ValueError:
+            return token
+        if address.version == 6:
+            prefix = ":".join(part.lstrip("0") or "0" for part in address.exploded.split(":")[:2])
+            return prefix + ":…" + token[len(base):]
+        octets = str(address).split(".")
+        return ".".join(octets[:2]) + ".*.*" + token[len(base):]
+    return REPORT_IPV4.sub(replace_ip, REPORT_IPV6.sub(replace_ip, value))
+
+
+class HtmlEvidence:
+    def __init__(self, full_ips):
+        self.full_ips = full_ips
+        self.parts = []
+
+    def text(self, value):
+        if value is None or value == "":
+            return "—"
+        text = str(value)
+        return escape(text if self.full_ips else mask_report_ips(text), quote=True)
+
+    def badge(self, state, label=None):
+        return f'<span class="badge {state}">{self.text(label or PLAIN_LABELS[state])}</span>'
+
+    def section(self, title):
+        self.parts.append(f"<h3>{self.text(title)}</h3>")
+
+    def note(self, text):
+        self.parts.append(f'<p class="note">{self.text(text)}</p>')
+
+    def table(self, headers, rows):
+        rows = list(rows)
+        if not rows:
+            return
+        heading = "".join(f'<th scope="col">{self.text(title)}</th>' for title in headers)
+        body = []
+        for row in rows:
+            cells = [f'<th scope="row">{self.text(row[0])}</th>']
+            for cell in row[1:]:
+                value = self.badge(*cell) if isinstance(cell, tuple) else self.text(cell)
+                cells.append(f"<td>{value}</td>")
+            body.append("<tr>" + "".join(cells) + "</tr>")
+        self.parts.append('<div class="table-wrap"><table><thead><tr>' + heading +
+                          "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div>")
+
+    def details(self, title, populate):
+        evidence = HtmlEvidence(self.full_ips)
+        populate(evidence)
+        if evidence.parts:
+            self.parts.extend((f'<details><summary>{self.text(title)}</summary><div class="details-body">',
+                               *evidence.parts, "</div></details>"))
+
+
+REPORT_SECTIONS = (
+    ("hardware", "硬件与性能", "核对套餐配置，并看 CPU、内存或硬盘的实测表现。",
+     ("system", "cpu", "memory", "disk", "health", "pressure")),
+    ("ip", "公网 IP", "看这台机器怎样连出去，以及各来源看到的出口和信誉线索。", ("ip", "nat")),
+    ("network", "网络质量", "看下载、上传和网页连接稳不稳定。Cloudflare 的不同协议分开显示。",
+     ("dns", "https-speed", "iperf-tcp", "iperf-udp", "stability", "cf-edge", "cf-dns", "cf-http", "cf-site", "cf-tunnel",
+      "client-proxy", "inbound", "mtu")),
+    ("routes", "回程路由", "延迟越短，来回等待越少。掉包表示发出的测速包有多少没收到回复。", ("routes",)),
+    ("services", "网站与银行", "同一台 VPS 可以打开某些服务，也可能在另一些服务上遇到验证或拒绝。",
+     ("websites", "platforms", "banks", "bank-browser", "smtp", "mail")),
+)
+
+
+def report_metric_cards(report, outcomes):
+    net = report["网络"]
+    system = report.get("系统概况", {})
+    speed = net.get("HTTPS吞吐", net.get("直连HTTPS吞吐", {}))
+    cards = []
+    if system:
+        ram = memory_size(system.get("内存", {}).get("MemTotal"))
+        specs = [f"{system['进程可用的逻辑CPU数']} vCPU"] if system.get("进程可用的逻辑CPU数") else []
+        if ram:
+            specs.append(ram + " 内存")
+        cards.append(("机器配置", " · ".join(specs) or "已读取", system.get("系统")))
+    if "ip" in outcomes:
+        families = [family for family, row in net.get("公网出口", {}).items() if row.get("出口IP")]
+        cards.append(("公网出口", " / ".join(families) or "未测到", outcomes["ip"][1]))
+    if "https-speed" in outcomes:
+        down, up = speed.get("下载中位_Mbps"), speed.get("上传中位_Mbps")
+        headline = measure(down, " Mbps") if down is not None else measure(up, " Mbps") if up is not None else "未测到网速"
+        caption = "下载中位数" if down is not None else "上传中位数" if up is not None else None
+        if down is not None and up is not None:
+            caption += f" · 上传 {measure(up, ' Mbps')}"
+        cards.append(("实测网速", headline, caption or outcomes["https-speed"][1]))
+    if "banks" in outcomes:
+        observed = [entry for entry in outcomes["banks"][2] if entry[1] != "read"]
+        if observed:
+            good = sum(state == "ok" for _, state, _ in observed)
+            cards.append(("银行公开入口", f"{good}/{len(observed)} 能打开", outcomes["banks"][1]))
+    return cards
+
+
+def html_project_overview(view, keys, outcomes):
+    view.table(("检查项目", "结果", "看到什么"),
+               [(PLAIN_NAMES[key], (outcomes[key][0], None), outcomes[key][1]) for key in keys if key in outcomes])
+
+
+def html_route_overview(view, routes):
+    samples = routes.get("样本", [])
+    if not samples:
+        return
+    delays = [row.get("ICMP", {}).get("中位_ms") for row in samples]
+    maximum = max([value for value in delays if value is not None] or [1])
+    maximum = max(maximum, 1)
+    body = []
+    for row, delay in zip(samples, delays):
+        ping = row.get("ICMP", {})
+        loss = ping.get("丢包百分比")
+        state = "unknown" if delay is None else "limited" if loss else "ok"
+        label = {"ok": "收到回复", "limited": "有掉包", "unknown": "未测到延迟"}[state]
+        text = view.text(measure(delay, " 毫秒"))
+        if delay is not None:
+            length = min(100, max(0, round(delay * 100 / maximum)))
+            text = f'<span class="route-meter"><i aria-hidden="true"><b style="--length:{length}%"></b></i>{text}</span>'
+        body.append(f'<tr><th scope="row">{view.text(row["目标"])}</th><td>{text}</td>'
+                    f'<td>{view.text(measure(loss, "%"))}</td><td>{view.badge(state, label)}</td></tr>')
+    view.parts.append('<div class="table-wrap"><table><thead><tr><th scope="col">测点</th>'
+                      '<th scope="col">中位延迟</th><th scope="col">掉包</th><th scope="col">结果</th>'
+                      '</tr></thead><tbody>' + "".join(body) + "</tbody></table></div>")
+    view.note("条形长度按本次测到的延迟比较。测点未回测速包时，网页或其他服务仍可能可用。")
+
+
+def html_route_hops(view, routes):
+    for row in routes.get("样本", []):
+        if not row.get("追踪方式"):
+            continue
+        hops = row.get("逐跳", [])
+        target = row.get("选用IP")
+        proved = row.get("追踪到达目标")
+        method = row["追踪方式"]
+
+        def populate(box):
+            box.note(f"目标地址 {target or '未取得'} · {method} · {'已看到目标回应' if proved else '没有看到目标回应'}")
+            box.table(("第几跳", "回应地址", "网络归属", "延迟", "该跳掉包"), [
+                (hop["跳"], hop.get("IP") or "未回应",
+                 " / ".join("AS" + str(asn) + (" " + ROUTE_ASNS[asn] if asn in ROUTE_ASNS else "") for asn in hop.get("ASN", [])) or None,
+                 measure(hop.get("平均_ms", hop.get("单次_ms")), " ms"), measure(hop.get("跳点丢包百分比"), "%"))
+                for hop in hops])
+        view.details(row["目标"], populate)
+    if coverage := routes.get("ASN查询"):
+        view.note(f"共看到 {coverage['公开跳点IP数']} 个公网回应地址，其中 {coverage['取得ASN数']} 个查到了网络归属。"
+                  "某一中间跳未回应，只说明测不到那一跳。")
+
+
+def html_speed_overview(view, net):
+    row = net.get("HTTPS吞吐", net.get("直连HTTPS吞吐", {}))
+    values = (("下载", row.get("下载中位_Mbps"), "下载速率分布_Mbps"),
+              ("上传", row.get("上传中位_Mbps"), "上传速率分布_Mbps"))
+    maximum = max([value for _, value, _ in values if value is not None] or [0])
+    if not maximum:
+        return
+    output = []
+    for direction, value, distribution_key in values:
+        measured = row.get(distribution_key, {}).get("样本数")
+        count = f"{measured}/{row['计划轮数']}" if measured is not None and row.get("计划轮数") else "—"
+        if value is None:
+            speed_label = "未测到"
+        else:
+            length = min(100, max(0, round(value * 100 / maximum)))
+            speed_label = (f'<span class="route-meter"><i aria-hidden="true"><b style="--length:{length}%"></b></i>'
+                           f'{view.text(measure(value, " Mbps"))}</span>')
+        output.append(f'<tr><th scope="row">{direction}</th><td>{speed_label}</td><td>{view.text(count)}</td></tr>')
+    view.parts.append('<div class="table-wrap"><table aria-label="实测下载和上传"><thead><tr><th scope="col">方向</th>'
+                      '<th scope="col">实测速率</th><th scope="col">成功轮数</th></tr></thead><tbody>' +
+                      "".join(output) + "</tbody></table></div>")
+    view.note("测速只代表到这次测速站点的速度。回程一栏显示 VPS 到各测点的延迟和掉包。")
+
+
+def html_service_overview(view, net, keys, outcomes):
+    if "websites" in keys:
+        view.section("常用网站")
+        view.table(("网站", "公开网页", "观察"), [
+            (name, (state, None), note) for name, state, note in outcomes["websites"][2]])
+    if "banks" in keys:
+        view.section("银行公开入口")
+        bank = net.get("银行", {})
+        rows = []
+        for item in bank.get("站点", []):
+            risk = item["匿名访问风险"]
+            page = item[risk["评估入口"]]
+            home = item.get("公开官网")
+            state, proof = plain_http(page)
+            home_result = plain_http(home) if home is not None else ("skipped", "")
+            result_label = ("能打开" if risk.get("等级") == "低" else "页面能打开") if state == "ok" else None
+            observation = proof
+            if state == "ok" and risk.get("等级") == "未知":
+                observation = " · ".join(filter(None, (proof, "未确认有登录控件")))
+            rows.append((item["银行"], (home_result[0], home_result[1] or None), (state, result_label), observation, risk["等级"]))
+        view.table(("银行", "官网", "登录入口", "观察", "匿名访问风险"), rows)
+        if rows:
+            view.note("这一项能看出公开入口能否打开。登录账号、交易和银行账户风控需另行确认。")
+    for key in ("platforms", "bank-browser", "mail"):
+        if key in keys:
+            view.details(PLAIN_NAMES[key], lambda box: box.table(
+                ("测点", "结果", "观察"), [(name, (state, None), note) for name, state, note in outcomes[key][2]]))
+
+
+def html_findings(outcomes, report):
+    findings = []
+    for key in ("banks", "websites", "platforms", "stability", "cf-http", "ip", "routes", "dns"):
+        if key not in outcomes:
+            continue
+        state, summary, rows = outcomes[key][:3]
+        notable = [(name, outcome, note) for name, outcome, note in rows if outcome in ("limited", "unknown", "skipped")]
+        if notable:
+            for name, outcome, note in notable[:3]:
+                # An absent optional protocol is meaningful, but has lower priority than an observed service refusal.
+                findings.append((outcome, name, note or summary))
+        elif state in ("limited", "unknown"):
+            findings.append((state, PLAIN_NAMES[key], summary))
+    if family := report["网络"].get("地址族说明", {}).get("IPv6"):
+        findings.append(("skipped", "IPv6", family))
+    order = {"limited": 0, "unknown": 1, "skipped": 2}
+    return sorted(dict.fromkeys(findings), key=lambda item: order[item[0]])[:5]
+
+
+def render_html(report, full_ips=False):
+    renderer = HtmlEvidence(full_ips)
+    net = report["网络"]
+    selected = [row for row in report["项目结果"] if row["status"] != "not_selected"]
+    outcomes = {row["参数名"]: plain_project(row["参数名"], report, row) for row in selected}
+    sections = [(section, title, caption, tuple(key for key in keys if key in outcomes))
+                for section, title, caption, keys in REPORT_SECTIONS if any(key in outcomes for key in keys)]
+    states = Counter(value[0] for value in outcomes.values())
+    overview = " · ".join(f"{label} {states[state]} 项" for state, label in PLAIN_LABELS.items() if states[state])
+    demo = report["网络模式"].startswith("演示")
+    safeguards = report.get("运行保护", {})
+    mode = ("模拟数据" if demo else "只读巡检" if safeguards.get("只读巡检") else
+            "深度检测" if safeguards.get("深度测试") else "普通检测")
+    started = report.get("启动时间_UTC")
+    date = f'{started[:19].replace("T", " ")} UTC' if not demo and started else ""
+    cards = report_metric_cards(report, outcomes)
+    findings = html_findings(outcomes, report)
+    copy = [f"VPS 体检报告 · {mode}", overview]
+    copy.extend(" · ".join(str(value) for value in metric if value) for metric in cards)
+    copy.extend(f"{PLAIN_LABELS[state]} · {name} · {note}" for state, name, note in findings)
+    renderer.parts.extend((
+        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width,initial-scale=1">',
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; '
+        'script-src \'unsafe-inline\'; base-uri \'none\'; form-action \'none\'">',
+        "<title>VPS 体检报告</title><style>", REPORT_STYLE, "</style></head><body><main class=\"report\">",
+        f'<header class="top"><strong>VPS 体检</strong><span>{renderer.text("v" + report["版本"] + (" · " + date if date else ""))}</span></header>',
+        '<section class="hero" id="overview" aria-label="体检总览"><div class="hero-row"><div>',
+        renderer.badge("read", mode), "<h1>VPS 体检报告</h1>",
+        f"<p>{renderer.text(overview)} · 共 {report['耗时_秒']:g} 秒</p></div>",
+        '<div class="actions"><button type="button" id="copy-summary">复制摘要</button><output id="copy-feedback" aria-live="polite"></output></div></div>',
+    ))
+    if cards:
+        renderer.parts.append('<div class="metrics">')
+        for label, value, detail in cards:
+            caption = f"<span>{renderer.text(detail)}</span>" if detail else ""
+            renderer.parts.append(f'<div class="metric"><small>{renderer.text(label)}</small><strong>{renderer.text(value)}</strong>{caption}</div>')
+        renderer.parts.append("</div>")
+    renderer.parts.extend(('<details class="copybox" hidden><summary>报告摘要</summary><div class="details-body">',
+                           '<textarea readonly id="summary-text" aria-label="报告摘要">' + renderer.text("\n".join(copy)) +
+                           '</textarea></div></details></section>',
+                           '<nav class="toc" aria-label="报告分区"><a href="#overview">总览</a>'))
+    renderer.parts.extend(f'<a href="#{section}">{renderer.text(title)}</a>' for section, title, _, _ in sections)
+    renderer.parts.append("</nav>")
+    if findings:
+        renderer.parts.append('<section class="panel" aria-labelledby="findings"><h2 id="findings">先看这些</h2><ul class="findings">')
+        renderer.parts.extend(f"<li>{renderer.badge(state)}<span><strong>{renderer.text(name)}</strong>{renderer.text(note)}</span></li>"
+                              for state, name, note in findings)
+        renderer.parts.append("</ul></section>")
+    for section, title, caption, keys in sections:
+        renderer.parts.append(f'<section class="panel" id="{section}" aria-label="{renderer.text(title)}">'
+                              f"<h2>{renderer.text(title)}</h2><p class=\"why\">{renderer.text(caption)}</p>")
+        if section == "routes":
+            routes = net.get("延迟及回程", {})
+            if routes.get("样本"):
+                html_route_overview(renderer, routes)
+                renderer.details("查看测点和逐跳记录", lambda view: html_route_hops(view, routes))
+            else:
+                html_project_overview(renderer, keys, outcomes)
+        elif section == "services":
+            html_service_overview(renderer, net, keys, outcomes)
+            remaining = tuple(key for key in keys if key not in ("websites", "banks"))
+            html_project_overview(renderer, remaining, outcomes)
+        else:
+            if section == "network":
+                html_speed_overview(renderer, net)
+                for note in net.get("地址族说明", {}).values():
+                    renderer.note(note)
+            html_project_overview(renderer, keys, outcomes)
+            if section == "hardware":
+                renderer.details("查看配置、读写速度和采样数据",
+                                 lambda view: (render_hardware(view, report, False), render_health(view, report, net, False)))
+            elif section == "ip":
+                detail_net = net if full_ips else {**net, "IP质量": {**net.get("IP质量", {}), "出口列表": [
+                    {key: value for key, value in row.items() if key != "反向DNS"}
+                    for row in net.get("IP质量", {}).get("出口列表", [])]}}
+                renderer.details("查看地址归属、名单证据和检测范围",
+                                 lambda view: (render_ip(view, detail_net, False), render_nat(view, net.get("UDP映射", {}))))
+            else:
+                speed_net = {key: value for key, value in net.items() if key not in ("延迟及回程", "公开服务")}
+                renderer.details("查看测速、Cloudflare 协议和连接细节",
+                                 lambda view: (render_network(view, speed_net, False),
+                                               render_cloudflare(view, net["Cloudflare"]) if "Cloudflare" in net else None,
+                                               render_connections(view, net)))
+        renderer.parts.append("</section>")
+    if backup_used(net):
+        renderer.parts.append("<footer>部分内置公网测点使用了备用公共 DNS 取得地址。")
+    else:
+        renderer.parts.append("<footer>")
+    renderer.parts.append(" 公网地址按你的设置保留。" if full_ips else " IP 地址已做遮挡。")
+    renderer.parts.extend(("</footer></main><script>", REPORT_COPY_SCRIPT, "</script></body></html>"))
+    return "\n".join(renderer.parts)
 
 
 def bounded_int(minimum, maximum):
@@ -4731,7 +5156,10 @@ def parser():
     depth = cli.add_mutually_exclusive_group()
     depth.add_argument("--read-only", action="store_true", help="跳过主动性能负载和浏览器，保留轻量巡检")
     depth.add_argument("--deep", action="store_true", help="启用多轮本机性能、直接 I/O 和网络稳定性检测")
-    cli.add_argument("--json", action="store_true", help="报告以 JSON 输出到 stdout")
+    output = cli.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="报告以 JSON 输出到 stdout")
+    output.add_argument("--html", action="store_true", help="输出独立网页报告，实时进度另行显示")
+    cli.add_argument("--html-full-ips", action="store_true", help="在网页报告中保留完整 IP 地址")
     cli.add_argument("--system-dns-only", action="store_true", help="内置公网测点也只用系统 DNS")
     cli.add_argument("--disk-dir", type=Path, default=Path.cwd(), help="匿名磁盘基准的挂载目录，默认当前目录")
     cli.add_argument("--disk-mib", type=bounded_int(0, 1024), help="每轮匿名磁盘数据量 MiB，普通 32，深度 128，0 跳过")
@@ -5327,6 +5755,34 @@ def smoke_live_report(check):
     print("实时报告通过  快项目先发布、没有重复结果、备用解析校验、未测协议单列。")
 
 
+def smoke_html_report(check):
+    from contextlib import redirect_stderr
+    from unittest.mock import patch
+
+    args = parser().parse_args(["--demo", "--deep", "--tests", "system,ip,routes,banks,websites,cf-http,https-speed"])
+    report = make_report(args)
+    injected = "<img src=x onerror=alert(1)> fe80::abcd:9876%eth0"
+    report["网络"]["公开服务"][0]["站点"] = injected
+    html = render_html(report)
+    check(html.startswith("<!doctype html>"), True)
+    for anchor in ("overview", "hardware", "ip", "network", "routes", "services"):
+        check(html.count(f'id="{anchor}"'), 1)
+        check(f'href="#{anchor}"' in html, True)
+    for snippet in ("模拟数据", "复制摘要", "Wells Fargo", "100.42", "198.51.*.*", "HTTP/3", "查看测点和逐跳记录"):
+        check(snippet in html, snippet != "100.42")
+    check((injected in html, "&lt;img src=x onerror=alert(1)&gt;" in html), (False, True))
+    check(("fe80::abcd:9876" in html, "fe80:0:…" in html), (False, True))
+    explicit = render_html(report, full_ips=True)
+    check(("198.51.100.42" in explicit, "fe80::abcd:9876%eth0" in explicit), (True, True))
+    check(mask_report_ips("[2001:db8::42]:443, 198.51.100.42/24."), "[2001:db8:…]:443, 198.51.*.*/24.")
+    with patch.object(sys, "argv", ["vps_diagnostics.py", "--html", "--demo", "--tests", "system"]):
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as progress:
+            check(main(), 0)
+    check((output.getvalue().startswith("<!doctype html>"), "100%" in progress.getvalue(),
+           'id="services"' in output.getvalue()), (True, True, False))
+    print("网页报告通过  所选分区、HTML 转义、IP 遮挡、逐跳记录与独立输出。")
+
+
 def smoke_test(live=False, live_request=https_request):
     def check(actual, expected):
         if actual != expected:
@@ -5417,6 +5873,7 @@ def smoke_test(live=False, live_request=https_request):
     smoke_deep(check)
     smoke_evidence_report(check)
     smoke_live_report(check)
+    smoke_html_report(check)
     configs = parser().parse_args(["--offline", "--disk-mib", "1", "--bench-seconds", "1"])
     check(configs.china_routes, None)
     before = set(configs.disk_dir.iterdir())
@@ -5437,6 +5894,8 @@ def main():
     cli = parser()
     args = cli.parse_args()
     SYSTEM_DNS_ONLY = args.system_dns_only
+    if args.html_full_ips and not args.html:
+        cli.error("--html-full-ips 需要搭配 --html")
     if args.self_test:
         smoke_test(args.self_test_live)
         return 0
@@ -5454,7 +5913,7 @@ def main():
     if args.china_cities and not args.china_routes:
         cli.error("--china-cities 不能与 --no-china-routes 同用")
     specialized = args.offline or args.ip_only or args.client_only or args.cloudflare_only
-    use_menu = args.menu or (not args.no_menu and args.tests is None and not args.demo and not args.json
+    use_menu = args.menu or (not args.no_menu and args.tests is None and not args.demo and not (args.json or args.html)
                              and not specialized and sys.stdin.isatty())
     if use_menu:
         if not sys.stdin.isatty():
@@ -5471,7 +5930,7 @@ def main():
     if not args.demo and args.selected_projects & {"system", "disk"} and not args.disk_dir.is_dir():
         cli.error("--disk-dir 必须指向现有目录")
     if not args.json:
-        args.live_report = LiveReport(args)
+        args.live_report = LiveReport(args, stream=sys.stderr if args.html else None)
     try:
         report = make_report(args)
     except KeyboardInterrupt:
@@ -5482,7 +5941,9 @@ def main():
         render(report, as_json=True)
     else:
         args.live_report.close(report)
-        if args.details:
+        if args.html:
+            print(render_html(report, full_ips=args.html_full_ips))
+        elif args.details:
             render(report, as_json=False, show_details=True)
     return 0
 

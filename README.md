@@ -2,12 +2,20 @@
 
 在 Linux VPS 上按需检查系统、性能、网络、出口 IP、银行公开入口和 Cloudflare。脚本需要 Python 3.8 或更新版本，可以用普通用户运行。
 
+## 浏览器报告
+
+下载[网页报告示例](vps_diagnostics_report_v2.0.0.html)后用浏览器打开。上方先看配置、网速和需要留意的结果。导航可跳转到硬件、公网 IP、网络质量、回程、网站与银行，各分区都有可展开的证据。
+
+报告参考 [NodeQuality](https://github.com/LloydAsp/NodeQuality) 的分区和摘要复制流程，网页中的结论、测速图和逐跳数据来自本脚本的检测结果。
+
+真实检测加 `--html` 可输出一份独立网页文件，选测、进度和逐项结果仍显示在终端。报告默认遮挡 IP 地址并省略反向 DNS 主机名。需要保留完整地址时再选择 `--html-full-ips`。打开网页所需的内容都包含在该文件内。
+
 ## 一键运行
 
-在 VPS 的 SSH 终端粘贴这条命令，进入 v1.9.0 只读菜单。下载的脚本在内存中运行，结果逐项输出到终端。也可以先查看 [v1.9.0 源码](https://github.com/Like0325-ZYFDB/vps-diagnostics/blob/v1.9.0/vps_diagnostics.py)。
+在 VPS 的 SSH 终端粘贴这条命令，进入 v2.0.0 只读菜单。下载的脚本在内存中运行，结果逐项输出到终端。也可以先查看 [v2.0.0 源码](https://github.com/Like0325-ZYFDB/vps-diagnostics/blob/v2.0.0/vps_diagnostics.py)。
 
 ```sh
-python3 -B -c 'from urllib.request import urlopen; exec(urlopen("https://raw.githubusercontent.com/Like0325-ZYFDB/vps-diagnostics/v1.9.0/vps_diagnostics.py", timeout=30).read())' --read-only --menu
+python3 -B -c 'from urllib.request import urlopen; exec(urlopen("https://raw.githubusercontent.com/Like0325-ZYFDB/vps-diagnostics/v2.0.0/vps_diagnostics.py", timeout=30).read())' --read-only --menu
 ```
 
 按编号输入项目，逗号分隔，支持范围。只读模式会跳过 CPU、内存、磁盘、带宽压测和浏览器渲染。下载脚本需要访问 GitHub，选择网络项目后会向相应的测点发送请求。
@@ -24,6 +32,8 @@ python3 -B -c 'from urllib.request import urlopen; exec(urlopen("https://raw.git
 | 运行默认深度项目 | `--deep --no-menu` |
 | 本机深度测试，检测阶段不联网 | `--offline --deep` |
 | 查看深度模式模拟报告 | `--deep --demo` |
+| 保存网页报告 | `--deep --menu --html > vps-report.html` |
+| 只生成网页示例 | `--deep --demo --html > vps-report.html` |
 | 核对指定城市的回程 | `--deep --tests routes --china-cities bj,sh,gz,cd` |
 | 核对自有邮件服务器的端口 | `--read-only --tests mail --mail-host mail.example.net` |
 
@@ -83,4 +93,4 @@ Cloudflare 五轮吞吐的有效载荷预算约 200 MiB，其他探测和协议�
 
 脚本不安装软件、不修改系统配置，也不启动常驻服务。部分项目使用已有的可选工具，缺少依赖时会在报告中说明。主动压测会短时间占用 CPU、内存、磁盘或带宽，业务 VPS 建议先用只读模式。
 
-输出示例见[实时进度模拟报告](vps_diagnostics_demo_v1.9.0.txt)。分享真实报告前请检查其中的公网 IP、主机名和监听信息。
+终端输出示例见[实时进度模拟报告](vps_diagnostics_demo_v2.0.0.txt)。分享真实报告前请检查其中的测点名称和监听信息。

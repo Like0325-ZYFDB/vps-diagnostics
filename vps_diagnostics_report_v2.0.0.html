@@ -1,0 +1,272 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>VPS 体检报告</title><style>
+
+:root{color-scheme:dark;--page:#0b111c;--panel:#131d2c;--panel-soft:#182438;--line:#2a3a52;
+--text:#edf3fb;--muted:#a8b8ce;--accent:#77ddca;--blue:#98baff;--green:#81e4ae;--amber:#ffd183;--grey:#bcc8da}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--page);color:var(--text);font:16px/1.65 system-ui,"Microsoft YaHei","PingFang SC",sans-serif}
+body:has(:target){scroll-padding-top:82px}
+a{color:var(--accent)}
+button,summary{font:inherit}
+a:focus-visible,summary:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
+.report{width:min(1080px,calc(100% - 48px));margin:0 auto;padding:32px 0 52px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:18px;color:var(--muted);font-size:14px}
+.top strong{color:var(--text);font-size:16px}
+.hero{border:1px solid var(--line);border-radius:20px;background:linear-gradient(125deg,#1b2d45,#141e2f 58%,#122c30);padding:30px}
+.hero-row{display:flex;justify-content:space-between;align-items:flex-start;gap:24px}
+.hero h1{margin:7px 0 6px;font-size:clamp(28px,4.5vw,48px);letter-spacing:-.035em;line-height:1.14}
+.hero p{margin:0;color:#c5d1e3}
+.badge{display:inline-block;border:1px solid currentColor;border-radius:6px;padding:1px 8px;font-weight:650;font-size:.83rem;white-space:nowrap}
+.badge.ok{color:var(--green);background:#123129}
+.badge.limited{color:var(--amber);background:#362a17}
+.badge.unknown,.badge.skipped{color:var(--grey);background:#243044}
+.badge.read{color:#bbd2ff;background:#203454}
+.actions{min-width:114px;text-align:right}
+.actions button{border:1px solid #6b8d9a;background:#172c37;color:#defaf2;cursor:pointer;
+padding:8px 12px;border-radius:9px;white-space:nowrap;font-weight:620}
+.actions button:hover{background:#264755}
+.actions output{display:block;max-width:150px;color:var(--muted);font-size:13px;margin-top:6px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%, 220px),1fr));gap:12px;margin-top:21px}
+.metric{min-width:0;border-radius:12px;border:1px solid #37516a;background:#111c2bb8;padding:14px 15px}
+.metric small{color:#aebfd6;font-size:14px}
+.metric strong{display:block;margin:3px 0;font-size:clamp(17px,2.25vw,24px);line-height:1.3;font-weight:720;overflow-wrap:anywhere}
+.metric span{display:block;color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.copybox{margin-top:14px}
+.copybox textarea{width:100%;min-height:110px;font:inherit;color:var(--text);background:var(--page);border:1px solid var(--line);padding:10px}
+.toc{display:flex;gap:5px;position:sticky;top:0;z-index:2;background:var(--page);padding:11px 0;margin:12px 0;overflow-x:auto}
+.toc a{white-space:nowrap;text-decoration:none;color:var(--text);background:#162335;border:1px solid var(--line);padding:5px 11px;border-radius:7px;font-size:14px}
+.toc a:hover{color:var(--accent);border-color:var(--accent)}
+.panel{border:1px solid var(--line);border-radius:14px;background:var(--panel);margin:16px 0;padding:21px 24px;scroll-margin-top:66px;min-width:0}
+.panel:target{border-color:var(--accent)}
+h2,h3,h4{line-height:1.35}
+h2{font-size:23px;margin:0 0 7px}
+h3{font-size:17px;margin:16px 0 8px}
+h4{font-size:15px;margin:14px 0 6px}
+.why,.note,.panel .empty{margin:4px 0 12px;color:var(--muted);font-size:14px;overflow-wrap:anywhere}
+.findings{padding:0;margin:8px 0 0;list-style:none}
+.findings li{padding:8px 0;display:grid;grid-template-columns:max-content 1fr;gap:10px;align-items:baseline}
+.findings li+li{border-top:1px solid var(--line)}
+.findings strong{padding-right:5px}
+.table-wrap{width:100%;overflow-x:auto;margin:9px 0 12px}
+table{width:100%;border-collapse:collapse;font-size:14px;text-align:left;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;vertical-align:top;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+thead th{background:var(--panel-soft);color:#cfdbed;font-weight:650;white-space:nowrap}
+tbody th{font-weight:620}
+tbody tr:hover{background:#182539}
+tbody td .badge{font-size:.79rem}
+.route-meter{min-width:138px;display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;white-space:nowrap}
+.route-meter i{height:7px;border-radius:6px;background:#283c55;overflow:hidden}
+.route-meter b{display:block;height:100%;width:var(--length);border-radius:6px;background:var(--accent)}
+details{border:1px solid var(--line);border-radius:9px;background:#101927;margin-top:10px}
+summary{cursor:pointer;padding:8px 11px;color:var(--blue);font-weight:620;font-size:14px}
+.details-body{padding:2px 10px 10px}
+footer{color:var(--muted);font-size:13px;margin-top:20px;overflow-wrap:anywhere}
+@media(max-width:640px){
+ .report{width:calc(100% - 24px);padding-top:18px}.top{font-size:12px}
+ .hero{padding:17px}.hero-row{display:block}.actions{text-align:left;margin-top:12px}.actions output{max-width:none}
+ .metrics{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin-top:14px}.metric{padding:10px}
+ .panel{padding:14px 12px;scroll-margin-top:12px}
+ .toc{margin:7px 0;padding:8px 0;position:static;flex-wrap:wrap;overflow:visible}
+ .toc a{padding:4px 8px}.table-wrap th,.table-wrap td{padding:7px 8px}
+}
+@media(max-width:360px){.metrics{grid-template-columns:1fr}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media print{
+ :root{color-scheme:light;--page:white;--panel:white;--panel-soft:#f0f4f9;--line:#a7b2c0;--text:#182233;--muted:#344459;--accent:#166557;--blue:#24416d}
+ .report{width:100%;padding:0}.toc,.actions,.copybox{display:none}.hero,.metric,details,tbody tr:hover{background:white}
+ .hero p,.metric small,thead th{color:var(--muted)}.badge.ok,.badge.limited,.badge.unknown,.badge.skipped,.badge.read{color:#222;background:white}
+ h2{break-after:avoid}tr{break-inside:avoid}
+}
+
+</style></head><body><main class="report">
+<header class="top"><strong>VPS 体检</strong><span>v2.0.0</span></header>
+<section class="hero" id="overview" aria-label="体检总览"><div class="hero-row"><div>
+<span class="badge read">模拟数据</span>
+<h1>VPS 体检报告</h1>
+<p>可用 12 项 · 受限 4 项 · 未测 4 项 · 已测 6 项 · 共 0 秒</p></div>
+<div class="actions"><button type="button" id="copy-summary">复制摘要</button><output id="copy-feedback" aria-live="polite"></output></div></div>
+<div class="metrics">
+<div class="metric"><small>机器配置</small><strong>2 vCPU · 2.00 GiB 内存</strong><span>Ubuntu 24.04 LTS</span></div>
+<div class="metric"><small>公网出口</small><strong>IPv4</strong><span>确认有公网出口，信誉按来源显示</span></div>
+<div class="metric"><small>实测网速</small><strong>286.4 Mbps</strong><span>下载中位数 · 上传 75.8 Mbps</span></div>
+<div class="metric"><small>银行公开入口</small><strong>2/6 能打开</strong><span>可用 2 项 / 受限 3 项 / 未测到 1 项</span></div>
+</div>
+<details class="copybox" hidden><summary>报告摘要</summary><div class="details-body">
+<textarea readonly id="summary-text" aria-label="报告摘要">VPS 体检报告 · 模拟数据
+可用 12 项 · 受限 4 项 · 未测 4 项 · 已测 6 项
+机器配置 · 2 vCPU · 2.00 GiB 内存 · Ubuntu 24.04 LTS
+公网出口 · IPv4 · 确认有公网出口，信誉按来源显示
+实测网速 · 286.4 Mbps · 下载中位数 · 上传 75.8 Mbps
+银行公开入口 · 2/6 能打开 · 可用 2 项 / 受限 3 项 / 未测到 1 项
+受限 · Wells Fargo · 站点拒绝访问 · HTTP 403 · 匿名风险 高
+受限 · 汇丰香港 · 出现验证页 · HTTP 403 · 匿名风险 中
+受限 · 中国银行 · 站点限速 · HTTP 429 · 匿名风险 中
+受限 · ChatGPT · 出现验证页 · HTTP 403
+受限 · Google IPv4 · 7/8 次正常响应</textarea></div></details></section>
+<nav class="toc" aria-label="报告分区"><a href="#overview">总览</a>
+<a href="#hardware">硬件与性能</a>
+<a href="#ip">公网 IP</a>
+<a href="#network">网络质量</a>
+<a href="#routes">回程路由</a>
+<a href="#services">网站与银行</a>
+</nav>
+<section class="panel" aria-labelledby="findings"><h2 id="findings">先看这些</h2><ul class="findings">
+<li><span class="badge limited">受限</span><span><strong>Wells Fargo</strong>站点拒绝访问 · HTTP 403 · 匿名风险 高</span></li>
+<li><span class="badge limited">受限</span><span><strong>汇丰香港</strong>出现验证页 · HTTP 403 · 匿名风险 中</span></li>
+<li><span class="badge limited">受限</span><span><strong>中国银行</strong>站点限速 · HTTP 429 · 匿名风险 中</span></li>
+<li><span class="badge limited">受限</span><span><strong>ChatGPT</strong>出现验证页 · HTTP 403</span></li>
+<li><span class="badge limited">受限</span><span><strong>Google IPv4</strong>7/8 次正常响应</span></li>
+</ul></section>
+<section class="panel" id="hardware" aria-label="硬件与性能"><h2>硬件与性能</h2><p class="why">核对套餐配置，并看 CPU、内存或硬盘的实测表现。</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">检查项目</th><th scope="col">结果</th><th scope="col">看到什么</th></tr></thead><tbody><tr><th scope="row">机器配置</th><td><span class="badge read">已测</span></td><td>Ubuntu 24.04 LTS · 2 核 · 内存 2.00 GiB · 硬盘可用 36.8 GiB</td></tr><tr><th scope="row">处理器速度</th><td><span class="badge read">已测</span></td><td>单核 647.2 MiB/s / 多核 1112.8 MiB/s</td></tr><tr><th scope="row">内存速度</th><td><span class="badge read">已测</span></td><td>内存搬运 11600.5 MiB/s</td></tr><tr><th scope="row">硬盘速度</th><td><span class="badge read">已测</span></td><td>读 512.7 MiB/s / 写 291.4 MiB/s</td></tr><tr><th scope="row">系统健康</th><td><span class="badge read">已测</span></td><td>系统历史上因内存用尽终止进程 0 次</td></tr><tr><th scope="row">高负载时会不会卡</th><td><span class="badge read">已测</span></td><td>测试期间，CPU 有 1.4% 的时间被宿主机占用</td></tr></tbody></table></div>
+<details><summary>查看配置、读写速度和采样数据</summary><div class="details-body">
+<h3>系统与硬件</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">项目</th><th scope="col">观测</th></tr></thead><tbody><tr><th scope="row">操作系统</th><td>Ubuntu 24.04 LTS · x86_64</td></tr><tr><th scope="row">CPU 型号</th><td>AMD EPYC 7B13</td></tr><tr><th scope="row">逻辑 CPU 可用/可见</th><td>2 / 2</td></tr><tr><th scope="row">内存总量</th><td>2.00 GiB</td></tr><tr><th scope="row">磁盘总量</th><td>48 GiB</td></tr><tr><th scope="row">磁盘可用</th><td>36.8 GiB</td></tr><tr><th scope="row">文件系统</th><td>ext4</td></tr><tr><th scope="row">TCP 拥塞控制 / 队列</th><td>bbr / fq</td></tr><tr><th scope="row">虚拟化</th><td>kvm</td></tr><tr><th scope="row">来宾核心拓扑</th><td>2</td></tr><tr><th scope="row">首逻辑核频率样本 MHz</th><td>2450.0</td></tr><tr><th scope="row">CPU0 缓存</th><td>L1 Data 32K / L2 Unified 512K</td></tr><tr><th scope="row">CPU 可见扩展</th><td>AES / SHA / AVX2</td></tr><tr><th scope="row">内存已用估计 / 总量</th><td>512.00 MiB / 2.00 GiB</td></tr><tr><th scope="row">Swap 已用 / 总量</th><td>64.00 MiB / 1.00 GiB</td></tr><tr><th scope="row">TCP 接收缓冲 字节</th><td>4096 131072 6291456</td></tr><tr><th scope="row">TCP 发送缓冲 字节</th><td>4096 16384 4194304</td></tr><tr><th scope="row">内存可用</th><td>1.50 GiB</td></tr><tr><th scope="row">在线时长</th><td>71.2 小时</td></tr><tr><th scope="row">负载 1/5/15 分钟</th><td>0.04 / 0.07 / 0.09</td></tr></tbody></table></div>
+<h3>本机性能</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">指标</th><th scope="col">数值／中位</th><th scope="col">轮数</th><th scope="col">轮间范围 MiB/s</th></tr></thead><tbody><tr><th scope="row">CPU 单线程 SHA-256</th><td>647.2 MiB/s</td><td>3</td><td>621.31–660.14</td></tr><tr><th scope="row">CPU 并行 SHA-256</th><td>1112.8 MiB/s</td><td>3</td><td>1068.29–1135.06</td></tr><tr><th scope="row">CPU 并行 DEFLATE</th><td>122.5 MiB/s</td><td>3</td><td>117.6–124.95</td></tr><tr><th scope="row">内存复制</th><td>11600.5 MiB/s</td><td>3</td><td>11136.5–11832.5</td></tr><tr><th scope="row">磁盘顺序读</th><td>512.7 MiB/s</td><td>3</td><td>491.5–520.2</td></tr><tr><th scope="row">磁盘顺序写（含同步）</th><td>291.4 MiB/s</td><td>3</td><td>265.8–305.2</td></tr><tr><th scope="row">磁盘 4 KiB 随机读</th><td>8100 IOPS</td><td>—</td><td>—</td></tr><tr><th scope="row">磁盘 4 KiB 随机写（含末尾同步）</th><td>10500 IOPS</td><td>—</td><td>—</td></tr><tr><th scope="row">4 KiB 写入并同步 P95</th><td>3.8 ms</td><td>—</td><td>—</td></tr><tr><th scope="row">测试期间 CPU 被宿主机抢占</th><td>1.4%</td><td>—</td><td>—</td></tr></tbody></table></div>
+<h3>磁盘直接 I/O</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">块大小</th><th scope="col">方向</th><th scope="col">MiB/s</th><th scope="col">IOPS</th><th scope="col">P95 延迟</th><th scope="col">操作数</th></tr></thead><tbody><tr><th scope="row">4 KiB</th><td>读</td><td>55.8</td><td>14285</td><td>0.21 ms</td><td>128</td></tr><tr><th scope="row">4 KiB</th><td>写</td><td>48.5</td><td>12416</td><td>0.41 ms</td><td>128</td></tr><tr><th scope="row">64 KiB</th><td>读</td><td>276.3</td><td>4421</td><td>0.64 ms</td><td>64</td></tr><tr><th scope="row">64 KiB</th><td>写</td><td>159.4</td><td>2550</td><td>0.84 ms</td><td>64</td></tr><tr><th scope="row">512 KiB</th><td>读</td><td>445.8</td><td>892</td><td>1.28 ms</td><td>24</td></tr><tr><th scope="row">512 KiB</th><td>写</td><td>272.1</td><td>544</td><td>1.48 ms</td><td>24</td></tr><tr><th scope="row">1024 KiB</th><td>读</td><td>516</td><td>516</td><td>—</td><td>16</td></tr><tr><th scope="row">1024 KiB</th><td>写</td><td>311.2</td><td>311</td><td>—</td><td>16</td></tr></tbody></table></div>
+<p class="note">单轮分块结果。P95 至少需要 20 个样本，写入速率包含批末同步。</p>
+<h3>资源与系统健康</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">项目</th><th scope="col">观测</th></tr></thead><tbody><tr><th scope="row">cgroup CPU 配额</th><td>2 核</td></tr><tr><th scope="row">cgroup 内存余量</th><td>1536 MiB</td></tr><tr><th scope="row">系统 OOM 终止累计</th><td>0</td></tr><tr><th scope="row">当前 cgroup OOM 终止累计</th><td>0</td></tr><tr><th scope="row">磁盘可用 inode</th><td>1956480</td></tr><tr><th scope="row">时钟同步</th><td>已同步</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">接口</th><th scope="col">接收错误</th><th scope="col">接收丢弃</th><th scope="col">发送错误</th><th scope="col">发送丢弃</th></tr></thead><tbody><tr><th scope="row">eth0</th><td>0</td><td>7</td><td>0</td><td>0</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">采样阶段</th><th scope="col">时长</th><th scope="col">CPU 抢占</th><th scope="col">I/O 等待</th><th scope="col">PSI I/O</th></tr></thead><tbody><tr><th scope="row">空载</th><td>15 s</td><td>0.4%</td><td>0.1%</td><td>—</td></tr><tr><th scope="row">本机基准</th><td>—</td><td>1.4%</td><td>—</td><td>2.7%</td></tr></tbody></table></div>
+</div></details>
+</section>
+<section class="panel" id="ip" aria-label="公网 IP"><h2>公网 IP</h2><p class="why">看这台机器怎样连出去，以及各来源看到的出口和信誉线索。</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">检查项目</th><th scope="col">结果</th><th scope="col">看到什么</th></tr></thead><tbody><tr><th scope="row">公网 IP 和信誉</th><td><span class="badge ok">可用</span></td><td>确认有公网出口，信誉按来源显示</td></tr><tr><th scope="row">能不能发出 UDP 数据</th><td><span class="badge ok">可用</span></td><td>可用 2 项</td></tr></tbody></table></div>
+<details><summary>查看地址归属、名单证据和检测范围</summary><div class="details-body">
+<h3>公网出口与网络归属</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">地址族</th><th scope="col">公网 IP</th><th scope="col">起源 ASN</th><th scope="col">地区 / 城市</th><th scope="col">运营商或观测</th></tr></thead><tbody><tr><th scope="row">IPv4</th><td>198.51.*.*</td><td>AS64500</td><td>US / San Jose</td><td>示例云服务商</td></tr></tbody></table></div>
+<h3>IP 信誉与来源对照</h3>
+<p class="note">IPv4 198.51.*.* · 198.51.*.*/24</p>
+<p class="note">有机房或托管关联，已查近期名单未见命中  ·  分项覆盖 8/9</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">信号</th><th scope="col">实际证据</th></tr></thead><tbody><tr><th scope="row">机房/托管</th><td>Proxycheck.io 托管分类</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">覆盖项</th><th scope="col">结果</th><th scope="col">依据来源</th></tr></thead><tbody><tr><th scope="row">出口观测</th><td>完成</td><td>Cloudflare / ipify</td></tr><tr><th scope="row">近期IP滥用</th><td>完成</td><td>Blocklist.de</td></tr><tr><th scope="row">网段威胁名单</th><td>完成</td><td>Spamhaus DROP</td></tr><tr><th scope="row">起源ASN威胁名单</th><td>完成</td><td>Spamhaus ASN-DROP</td></tr><tr><th scope="row">邮件信誉</th><td>不可用</td><td>Spamhaus ZEN</td></tr><tr><th scope="row">代理与中继</th><td>完成</td><td>Proxycheck.io</td></tr><tr><th scope="row">机房与托管</th><td>完成</td><td>Proxycheck.io</td></tr><tr><th scope="row">地理位置</th><td>完成</td><td>IPWho</td></tr><tr><th scope="row">路由与验证</th><td>完成</td><td>RIPE RIS</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">数据库</th><th scope="col">位置</th><th scope="col">来源结果与标签</th><th scope="col">状态</th></tr></thead><tbody><tr><th scope="row">IPWho</th><td>US / San Jose</td><td>—</td><td>完成</td></tr><tr><th scope="row">Proxycheck.io</th><td>US</td><td>托管 / Hosting</td><td>完成</td></tr><tr><th scope="row">Spur</th><td>—</td><td>—</td><td>跳过</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">名单</th><th scope="col">结果</th><th scope="col">命中/缺失说明</th></tr></thead><tbody><tr><th scope="row">Spamhaus DROP</th><td>在该来源未命中</td><td>—</td></tr><tr><th scope="row">Blocklist.de</th><td>在该来源未命中</td><td>—</td></tr><tr><th scope="row">Spamhaus ZEN（邮件）</th><td>不可用</td><td>控制查询未通过</td></tr></tbody></table></div>
+<p class="note">RPKI AS64500 · 有效</p>
+<p class="note">未核实 · Spamhaus ZEN 控制查询未通过</p>
+<h3>UDP 出口与 NAT 映射</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">地址族</th><th scope="col">测点</th><th scope="col">看到的公网映射</th><th scope="col">往返延迟</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">IPv4</th><td>Cloudflare</td><td>198.51.*.*:40572</td><td>16.2 ms</td><td>完成</td></tr><tr><th scope="row">IPv4</th><td>Google</td><td>198.51.*.*:40572</td><td>21.9 ms</td><td>完成</td></tr></tbody></table></div>
+<p class="note">IPv4 · 两个测点看到相同映射 · 观测到地址或端口改写</p>
+<p class="note">STUN 观测当前 UDP 映射。</p>
+</div></details>
+</section>
+<section class="panel" id="network" aria-label="网络质量"><h2>网络质量</h2><p class="why">看下载、上传和网页连接稳不稳定。Cloudflare 的不同协议分开显示。</p>
+<div class="table-wrap"><table aria-label="实测下载和上传"><thead><tr><th scope="col">方向</th><th scope="col">实测速率</th><th scope="col">成功轮数</th></tr></thead><tbody><tr><th scope="row">下载</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:100%"></b></i>286.4 Mbps</span></td><td>5/5</td></tr><tr><th scope="row">上传</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:26%"></b></i>75.8 Mbps</span></td><td>5/5</td></tr></tbody></table></div>
+<p class="note">测速只代表到这次测速站点的速度。回程一栏显示 VPS 到各测点的延迟和掉包。</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">检查项目</th><th scope="col">结果</th><th scope="col">看到什么</th></tr></thead><tbody><tr><th scope="row">域名能不能解析</th><td><span class="badge ok">可用</span></td><td>系统 DNS 能解析域名</td></tr><tr><th scope="row">下载和上传速度</th><td><span class="badge ok">可用</span></td><td>下载 286.4 Mbps / 上传 75.8 Mbps</td></tr><tr><th scope="row">自有测点双向网速</th><td><span class="badge ok">可用</span></td><td>可用 2 项</td></tr><tr><th scope="row">自有测点掉包和波动</th><td><span class="badge ok">可用</span></td><td>可用 2 项</td></tr><tr><th scope="row">网页连接稳不稳定</th><td><span class="badge limited">受限</span></td><td>可用 1 项 / 受限 1 项</td></tr><tr><th scope="row">能不能连接 Cloudflare</th><td><span class="badge ok">可用</span></td><td>可用 1 项</td></tr><tr><th scope="row">Cloudflare DNS 能不能用</th><td><span class="badge ok">可用</span></td><td>可用 4 项</td></tr><tr><th scope="row">Cloudflare 网页连接协议</th><td><span class="badge ok">可用</span></td><td>可用 1 项 / 未测 1 项</td></tr><tr><th scope="row">自己的 Cloudflare 网站</th><td><span class="badge skipped">未测</span></td><td>示例未配置自有域名</td></tr><tr><th scope="row">Cloudflare Tunnel 本机状态</th><td><span class="badge skipped">未测</span></td><td>示例未配置 Tunnel 指标端口</td></tr><tr><th scope="row">外部能不能连进来</th><td><span class="badge skipped">未测</span></td><td>已看本机监听，外部能否连入需从另一台设备检查</td></tr><tr><th scope="row">网络能通过多大的包</th><td><span class="badge ok">可用</span></td><td>已确认能经过 1500 字节的数据包</td></tr></tbody></table></div>
+<details><summary>查看测速、Cloudflare 协议和连接细节</summary><div class="details-body">
+<h3>网络吞吐</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">测点</th><th scope="col">下载</th><th scope="col">上传</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">Cloudflare HTTPS</th><td>286.4 Mbps</td><td>75.8 Mbps</td><td>完成</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">方向</th><th scope="col">成功/计划</th><th scope="col">速率范围 Mbps</th></tr></thead><tbody><tr><th scope="row">下载</th><td>5/5</td><td>252.4–306.7</td></tr><tr><th scope="row">上传</th><td>5/5</td><td>69.1–80.1</td></tr></tbody></table></div>
+<p class="note">iperf3 · 192.0.*.*</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">iperf3 TCP</th><th scope="col">接收速率</th><th scope="col">重传</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">本端→测速端</th><td>273.8 Mbps</td><td>4</td><td>完成</td></tr><tr><th scope="row">测速端→本端</th><td>290.1 Mbps</td><td>2</td><td>完成</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">iperf3 UDP</th><th scope="col">负载 B</th><th scope="col">丢包</th><th scope="col">抖动</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">本端→测速端</th><td>1200</td><td>0%</td><td>1.1 ms</td><td>完成</td></tr><tr><th scope="row">本端→测速端</th><td>1400</td><td>0.4%</td><td>1.9 ms</td><td>完成</td></tr></tbody></table></div>
+<h3>DNS 解析</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">查询方式</th><th scope="col">中位耗时</th><th scope="col">成功/计划</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">系统DNS</th><td>9.3 ms</td><td>—</td><td>完成</td></tr><tr><th scope="row">Cloudflare DoH A</th><td>—</td><td>—</td><td>完成</td></tr></tbody></table></div>
+<h3>HTTPS 稳定性</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">测点</th><th scope="col">地址族</th><th scope="col">成功/计划</th><th scope="col">端到端中位</th><th scope="col">端到端范围</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">Cloudflare</th><td>IPv4</td><td>8/8</td><td>28.5 ms</td><td>24–35 ms</td><td>完成</td></tr><tr><th scope="row">Google</th><td>IPv4</td><td>7/8</td><td>45 ms</td><td>38–68 ms</td><td>部分完成</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">测点</th><th scope="col">地址族</th><th scope="col">解析</th><th scope="col">TCP</th><th scope="col">TLS</th><th scope="col">响应头</th></tr></thead><tbody><tr><th scope="row">Cloudflare</th><td>IPv4</td><td>5 ms</td><td>3 ms</td><td>12 ms</td><td>8.5 ms</td></tr><tr><th scope="row">Google</th><td>IPv4</td><td>—</td><td>—</td><td>—</td><td>—</td></tr></tbody></table></div>
+<p class="note">Cloudflare IPv4 · HTTP 200 × 8 / 证书到期 2027-02-15 UTC</p>
+<p class="note">Google IPv4 · TCP 连接失败 1 次 / HTTP 204 × 7</p>
+<h3>Cloudflare</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">地址族</th><th scope="col">项目</th><th scope="col">观测</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">IPv4</th><td>边缘 / WARP</td><td>SJC / off</td><td>完成</td></tr><tr><th scope="row">IPv4</th><td>HTTP/2</td><td>HTTP/2</td><td>完成</td></tr><tr><th scope="row">IPv4</th><td>HTTP/3</td><td>示例 curl 未声明 HTTP/3 支持</td><td>跳过</td></tr><tr><th scope="row">IPv4</th><td>DNS UDP</td><td>—</td><td>完成</td></tr><tr><th scope="row">IPv4</th><td>DNS TCP</td><td>—</td><td>完成</td></tr><tr><th scope="row">IPv4</th><td>DNS DoT</td><td>—</td><td>完成</td></tr><tr><th scope="row">IPv4</th><td>DNS DoH</td><td>—</td><td>完成</td></tr><tr><th scope="row">—</th><td>自有站点</td><td>示例未配置自有域名</td><td>跳过</td></tr><tr><th scope="row">—</th><td>Tunnel 本地指标</td><td>示例未配置 Tunnel 指标端口</td><td>跳过</td></tr></tbody></table></div>
+<h3>端口与连接</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">项目</th><th scope="col">观测</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">本机监听</th><td>1 条监听记录</td><td>完成</td></tr><tr><th scope="row">路径 MTU</th><td>1500 字节</td><td>完成</td></tr></tbody></table></div>
+</div></details>
+</section>
+<section class="panel" id="routes" aria-label="回程路由"><h2>回程路由</h2><p class="why">延迟越短，来回等待越少。掉包表示发出的测速包有多少没收到回复。</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">测点</th><th scope="col">中位延迟</th><th scope="col">掉包</th><th scope="col">结果</th></tr></thead><tbody><tr><th scope="row">北京电信 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:75%"></b></i>155 毫秒</span></td><td>0%</td><td><span class="badge ok">收到回复</span></td></tr><tr><th scope="row">北京联通 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:81%"></b></i>167 毫秒</span></td><td>0%</td><td><span class="badge ok">收到回复</span></td></tr><tr><th scope="row">北京移动 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:87%"></b></i>179 毫秒</span></td><td>3.33%</td><td><span class="badge limited">有掉包</span></td></tr><tr><th scope="row">上海电信 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:72%"></b></i>149 毫秒</span></td><td>0%</td><td><span class="badge ok">收到回复</span></td></tr><tr><th scope="row">上海联通 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:78%"></b></i>161 毫秒</span></td><td>0%</td><td><span class="badge ok">收到回复</span></td></tr><tr><th scope="row">上海移动 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:84%"></b></i>173 毫秒</span></td><td>3.33%</td><td><span class="badge limited">有掉包</span></td></tr><tr><th scope="row">广州电信 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:76%"></b></i>157 毫秒</span></td><td>0%</td><td><span class="badge ok">收到回复</span></td></tr><tr><th scope="row">广州联通 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:82%"></b></i>169 毫秒</span></td><td>0%</td><td><span class="badge ok">收到回复</span></td></tr><tr><th scope="row">广州移动 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:88%"></b></i>181 毫秒</span></td><td>3.33%</td><td><span class="badge limited">有掉包</span></td></tr><tr><th scope="row">成都电信 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:88%"></b></i>182 毫秒</span></td><td>0%</td><td><span class="badge ok">收到回复</span></td></tr><tr><th scope="row">成都联通 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:94%"></b></i>194 毫秒</span></td><td>0%</td><td><span class="badge ok">收到回复</span></td></tr><tr><th scope="row">成都移动 IPv4</th><td><span class="route-meter"><i aria-hidden="true"><b style="--length:100%"></b></i>206 毫秒</span></td><td>3.33%</td><td><span class="badge limited">有掉包</span></td></tr></tbody></table></div>
+<p class="note">条形长度按本次测到的延迟比较。测点未回测速包时，网页或其他服务仍可能可用。</p>
+<details><summary>查看测点和逐跳记录</summary><div class="details-body">
+<details><summary>北京电信 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 已看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>192.0.*.*</td><td>AS4809 电信 CN2</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>北京联通 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 已看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>192.0.*.*</td><td>AS4837 联通 169</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>北京移动 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 没有看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>上海电信 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 已看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>192.0.*.*</td><td>AS4809 电信 CN2</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>上海联通 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 已看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>192.0.*.*</td><td>AS4837 联通 169</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>上海移动 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 没有看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>广州电信 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 已看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>192.0.*.*</td><td>AS4809 电信 CN2</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>广州联通 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 已看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>192.0.*.*</td><td>AS4837 联通 169</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>广州移动 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 没有看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>成都电信 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 已看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>192.0.*.*</td><td>AS4809 电信 CN2</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>成都联通 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 已看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>192.0.*.*</td><td>AS4837 联通 169</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<details><summary>成都移动 IPv4</summary><div class="details-body">
+<p class="note">目标地址 192.0.*.* · MTR · 没有看到目标回应</p>
+<div class="table-wrap"><table><thead><tr><th scope="col">第几跳</th><th scope="col">回应地址</th><th scope="col">网络归属</th><th scope="col">延迟</th><th scope="col">该跳掉包</th></tr></thead><tbody><tr><th scope="row">1</th><td>198.51.*.*</td><td>AS64500</td><td>—</td><td>—</td></tr><tr><th scope="row">2</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr><tr><th scope="row">3</th><td>未回应</td><td>—</td><td>—</td><td>—</td></tr></tbody></table></div>
+</div></details>
+<p class="note">共看到 9 个公网回应地址，其中 9 个查到了网络归属。某一中间跳未回应，只说明测不到那一跳。</p>
+</div></details>
+</section>
+<section class="panel" id="services" aria-label="网站与银行"><h2>网站与银行</h2><p class="why">同一台 VPS 可以打开某些服务，也可能在另一些服务上遇到验证或拒绝。</p>
+<h3>常用网站</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">网站</th><th scope="col">公开网页</th><th scope="col">观察</th></tr></thead><tbody><tr><th scope="row">Cloudflare</th><td><span class="badge ok">可用</span></td><td>网页能打开 · HTTP 200</td></tr><tr><th scope="row">YouTube</th><td><span class="badge ok">可用</span></td><td>网页能打开 · HTTP 200</td></tr><tr><th scope="row">Netflix</th><td><span class="badge ok">可用</span></td><td>网页能打开 · HTTP 200</td></tr><tr><th scope="row">ChatGPT</th><td><span class="badge limited">受限</span></td><td>出现验证页 · HTTP 403</td></tr><tr><th scope="row">Claude</th><td><span class="badge ok">可用</span></td><td>网页能打开 · HTTP 200</td></tr><tr><th scope="row">Gemini</th><td><span class="badge ok">可用</span></td><td>网页能打开 · HTTP 200</td></tr></tbody></table></div>
+<h3>银行公开入口</h3>
+<div class="table-wrap"><table><thead><tr><th scope="col">银行</th><th scope="col">官网</th><th scope="col">登录入口</th><th scope="col">观察</th><th scope="col">匿名访问风险</th></tr></thead><tbody><tr><th scope="row">Chase</th><td><span class="badge ok">HTTP 200</span></td><td><span class="badge ok">能打开</span></td><td>HTTP 200</td><td>低</td></tr><tr><th scope="row">Bank of America</th><td><span class="badge ok">HTTP 200</span></td><td><span class="badge ok">页面能打开</span></td><td>HTTP 200 · 未确认有登录控件</td><td>未知</td></tr><tr><th scope="row">Wells Fargo</th><td><span class="badge ok">HTTP 200</span></td><td><span class="badge limited">受限</span></td><td>站点拒绝访问 · HTTP 403</td><td>高</td></tr><tr><th scope="row">汇丰香港</th><td><span class="badge ok">HTTP 200</span></td><td><span class="badge limited">受限</span></td><td>出现验证页 · HTTP 403</td><td>中</td></tr><tr><th scope="row">中国银行</th><td><span class="badge ok">HTTP 200</span></td><td><span class="badge limited">受限</span></td><td>站点限速 · HTTP 429</td><td>中</td></tr><tr><th scope="row">中国工商银行</th><td><span class="badge ok">HTTP 200</span></td><td><span class="badge unknown">未测到</span></td><td>安全连接未建立</td><td>未知</td></tr></tbody></table></div>
+<p class="note">这一项能看出公开入口能否打开。登录账号、交易和银行账户风控需另行确认。</p>
+<details><summary>流媒体和 AI 服务入口</summary><div class="details-body">
+<div class="table-wrap"><table><thead><tr><th scope="col">测点</th><th scope="col">结果</th><th scope="col">观察</th></tr></thead><tbody><tr><th scope="row">YouTube IPv4</th><td><span class="badge ok">可用</span></td><td>能读取公开内容信息 · HTTP 200</td></tr><tr><th scope="row">Spotify IPv4</th><td><span class="badge ok">可用</span></td><td>能读取公开内容信息 · HTTP 200</td></tr><tr><th scope="row">OpenAI IPv4</th><td><span class="badge ok">可用</span></td><td>服务有回应，继续使用需要密钥 · HTTP 401</td></tr><tr><th scope="row">Anthropic IPv4</th><td><span class="badge ok">可用</span></td><td>服务有回应，继续使用需要密钥 · HTTP 401</td></tr><tr><th scope="row">Gemini IPv4</th><td><span class="badge ok">可用</span></td><td>服务有回应，继续使用需要密钥 · HTTP 401</td></tr><tr><th scope="row">检测范围</th><td><span class="badge read">已测</span></td><td>本项检查公开入口，实际播放和使用需另行验证</td></tr></tbody></table></div>
+</div></details>
+<details><summary>自有邮件服务端口</summary><div class="details-body">
+<div class="table-wrap"><table><thead><tr><th scope="col">测点</th><th scope="col">结果</th><th scope="col">观察</th></tr></thead><tbody><tr><th scope="row">SMTP 25 IPv4</th><td><span class="badge unknown">未测到</span></td><td>连不上服务器</td></tr><tr><th scope="row">SMTPS 465 IPv4</th><td><span class="badge ok">可用</span></td><td>—</td></tr><tr><th scope="row">Submission 587 IPv4</th><td><span class="badge ok">可用</span></td><td>—</td></tr><tr><th scope="row">POP3 110 IPv4</th><td><span class="badge ok">可用</span></td><td>—</td></tr><tr><th scope="row">POP3S 995 IPv4</th><td><span class="badge ok">可用</span></td><td>—</td></tr><tr><th scope="row">IMAP 143 IPv4</th><td><span class="badge ok">可用</span></td><td>—</td></tr><tr><th scope="row">IMAPS 993 IPv4</th><td><span class="badge ok">可用</span></td><td>—</td></tr></tbody></table></div>
+</div></details>
+<div class="table-wrap"><table><thead><tr><th scope="col">检查项目</th><th scope="col">结果</th><th scope="col">看到什么</th></tr></thead><tbody><tr><th scope="row">流媒体和 AI 服务入口</th><td><span class="badge ok">可用</span></td><td>可用 5 项</td></tr><tr><th scope="row">邮件能否直发（端口 25）</th><td><span class="badge skipped">未测</span></td><td>示例未配置自有邮件服务器</td></tr><tr><th scope="row">自有邮件服务端口</th><td><span class="badge ok">可用</span></td><td>可用 6 项 / 未测到 1 项</td></tr></tbody></table></div>
+</section>
+<footer>
+ IP 地址已做遮挡。
+</footer></main><script>
+
+const button = document.querySelector("#copy-summary");
+const field = document.querySelector("#summary-text");
+const feedback = document.querySelector("#copy-feedback");
+button.addEventListener("click", async () => {
+  try {
+    await navigator.clipboard.writeText(field.value);
+    feedback.textContent = "已复制";
+  } catch {
+    field.closest("details").hidden = false;
+    field.closest("details").open = true;
+    field.focus();
+    field.select();
+    feedback.textContent = "已选中摘要，可复制";
+  }
+});
+
+</script></body></html>
