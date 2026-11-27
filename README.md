@@ -4,10 +4,10 @@
 
 ## 一键运行
 
-在 VPS 的 SSH 终端粘贴这条命令，进入 v1.7.0 只读菜单。下载的脚本在内存中运行，报告输出到终端。也可以先查看 [v1.7.0 源码](https://github.com/Like0325-ZYFDB/vps-diagnostics/blob/v1.7.0/vps_diagnostics.py)。
+在 VPS 的 SSH 终端粘贴这条命令，进入 v1.8.0 只读菜单。下载的脚本在内存中运行，报告输出到终端。也可以先查看 [v1.8.0 源码](https://github.com/Like0325-ZYFDB/vps-diagnostics/blob/v1.8.0/vps_diagnostics.py)。
 
 ```sh
-python3 -B -c 'from urllib.request import urlopen; exec(urlopen("https://raw.githubusercontent.com/Like0325-ZYFDB/vps-diagnostics/v1.7.0/vps_diagnostics.py", timeout=30).read())' --read-only --menu
+python3 -B -c 'from urllib.request import urlopen; exec(urlopen("https://raw.githubusercontent.com/Like0325-ZYFDB/vps-diagnostics/v1.8.0/vps_diagnostics.py", timeout=30).read())' --read-only --menu
 ```
 
 按编号输入项目，逗号分隔，支持范围。只读模式会跳过 CPU、内存、磁盘、带宽压测和浏览器渲染。下载脚本需要访问 GitHub，选择网络项目后会向相应的测点发送请求。
@@ -24,6 +24,8 @@ python3 -B -c 'from urllib.request import urlopen; exec(urlopen("https://raw.git
 | 运行默认深度项目 | `--deep --no-menu` |
 | 本机深度测试，检测阶段不联网 | `--offline --deep` |
 | 查看深度模式模拟报告 | `--deep --demo` |
+| 核对指定城市的回程 | `--deep --tests routes --china-cities bj,sh,gz,cd` |
+| 核对自有邮件服务器的端口 | `--read-only --tests mail --mail-host mail.example.net` |
 
 ## 深度模式
 
@@ -43,7 +45,20 @@ Cloudflare 五轮吞吐的有效载荷预算约 200 MiB，其他探测和协议�
 
 ## 报告格式
 
-默认按系统、性能、IP 信誉、银行、Cloudflare 和网络项目分区。同类结果对齐成表，未完成和跳过的项目集中列在末尾。银行一行并排显示官网 HTTP 状态、入口 HTTP 状态、匿名访问风险和观测结果。
+报告按使用问题组织，未完成和跳过的项目集中列在末尾。分区与解释参考 [融合怪 Go 版用户指南](https://github.com/oneclickvirt/ecs/blob/master/README_NEW_USER.md) 和 [Shell 版实测报告](https://www.vpssubao.com/214.html)。
+
+| 报告分区 | 用它判断什么 |
+| --- | --- |
+| 系统与硬件 | 套餐能用到多少资源。区分来宾可见 CPU 与进程可用 CPU，列出缓存、指令扩展、Swap、文件系统、队列规则和 TCP 缓冲 |
+| 基准与健康 | 是 CPU、磁盘延迟还是 I/O 争抢在拖慢服务。磁盘按块大小并列吞吐、IOPS、样本数和 P95 |
+| 公网出口与 IP 信誉 | 出口在哪里、谁在宣告网段、哪些来源给出托管、代理或名单信号。按来源显示证据、缺失和冲突，显示 PTR 和 RPKI |
+| UDP 出口 | 用两个 STUN 测点对照公网映射。地址/端口改写和目的地差异可见，入站过滤和回环转发需单独实测 |
+| 回程与延迟 | 先看终点丢包和延迟，再看追踪末跳与已响应跳点。默认深度模式覆盖京沪广成 IPv4、有路由时的京沪广 IPv6。ASN 属于响应地址的归属证据，只能据此判断观测到的路径 |
+| 吞吐与 HTTPS | 将带宽与应用连接拆开。HTTPS 显示 DNS、TCP、TLS 和响应头分段耗时，保留成功样本数 |
+| 流媒体与 AI 端点 | IPv4/IPv6 分别请求 YouTube、Spotify 嵌入元数据和 OpenAI、Anthropic、Gemini 模型目录。有效元数据与 API 认证响应各有独立状态 |
+| 银行、邮件、Cloudflare | 银行并排显示官网和登录入口 HTTP、风险及证据。邮件协议仅测试明确指定的服务器。Cloudflare 分开看边缘节点、WARP、DNS、HTTP/3 和 Tunnel |
+
+三网固定测点来自 [融合怪 Shell 版地址清单](https://github.com/spiritLHLS/ecs/blob/main/ecs.sh#L2572-L2597)。路径归属通过 [Team Cymru](https://www.team-cymru.com/ip-asn-mapping) 查询，最多核对 48 个公开响应地址。平台端点观测不测试登录、账号、媒体播放或地区片库。STUN 样本采用 [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489.html) 的绑定响应。
 
 - `--summary` 只看主要结果。
 - `--details` 追加完整原始观测。
@@ -61,4 +76,4 @@ Cloudflare 五轮吞吐的有效载荷预算约 200 MiB，其他探测和协议�
 
 脚本不安装软件、不修改系统配置，也不启动常驻服务。部分项目使用已有的可选工具，缺少依赖时会在报告中说明。主动压测会短时间占用 CPU、内存、磁盘或带宽，业务 VPS 建议先用只读模式。
 
-完整输出示例见[深度模式模拟报告](vps_diagnostics_demo_v1.7.0.txt)。分享真实报告前请检查其中的公网 IP、主机名和监听信息。
+完整输出示例见[深度模式模拟报告](vps_diagnostics_demo_v1.8.0.txt)。分享真实报告前请检查其中的公网 IP、主机名和监听信息。
