@@ -12,10 +12,10 @@
 
 ## 一键运行
 
-在 VPS 的 SSH 终端粘贴这条命令，进入 v2.0.0 只读菜单。下载的脚本在内存中运行，结果逐项输出到终端。也可以先查看 [v2.0.0 源码](https://github.com/Like0325-ZYFDB/vps-diagnostics/blob/v2.0.0/vps_diagnostics.py)。
+在 VPS 的 SSH 终端粘贴这条命令，进入 v2.1.0 只读菜单。下载的脚本在内存中运行，终端按分区显示结果。也可以先查看 [v2.1.0 源码](https://github.com/Like0325-ZYFDB/vps-diagnostics/blob/v2.1.0/vps_diagnostics.py)。
 
 ```sh
-python3 -B -c 'from urllib.request import urlopen; exec(urlopen("https://raw.githubusercontent.com/Like0325-ZYFDB/vps-diagnostics/v2.0.0/vps_diagnostics.py", timeout=30).read())' --read-only --menu
+python3 -B -c 'from urllib.request import urlopen; exec(urlopen("https://raw.githubusercontent.com/Like0325-ZYFDB/vps-diagnostics/v2.1.0/vps_diagnostics.py", timeout=30).read())' --read-only --menu
 ```
 
 按编号输入项目，逗号分隔，支持范围。只读模式会跳过 CPU、内存、磁盘、带宽压测和浏览器渲染。下载脚本需要访问 GitHub，选择网络项目后会向相应的测点发送请求。
@@ -55,7 +55,7 @@ Cloudflare 五轮吞吐的有效载荷预算约 200 MiB，其他探测和协议�
 
 ## 报告格式
 
-终端默认显示正在测什么和完成了多少项。每项结束后立即显示白话结论、关键数值和限制。进度百分比按已结束项目计算，结束时只显示汇总。布局参考 [融合怪 Go 版用户指南](https://github.com/oneclickvirt/ecs/blob/master/README_NEW_USER.md) 和 [Shell 版实测报告](https://www.vpssubao.com/214.html)。
+终端按 NodeQuality 的「基本信息、IP 质量、网络质量、回程路由」排版。配置和本机测试完成后陆续输出，网络结果按分区放入对齐表格。彩色终端只在当前行刷新进度，复制出来的报告按分区阅读。IPv4 默认包含北京、上海、广州、成都的电信、联通、移动测点。银行官网和登录入口在网络质量中分列，回程显示观测到的 ASN 顺序。
 
 - 「可用」表示本项所测试的网页、连接或接口给出了预期响应。组合项目同时列出各子项。
 - 「受限」表示观察到拒绝、验证页、限速或实测掉包等情况。
@@ -77,8 +77,8 @@ Cloudflare 五轮吞吐的有效载荷预算约 200 MiB，其他探测和协议�
 
 三网固定测点来自 [融合怪 Shell 版地址清单](https://github.com/spiritLHLS/ecs/blob/main/ecs.sh#L2572-L2597)。路径归属通过 [Team Cymru](https://www.team-cymru.com/ip-asn-mapping) 查询，最多核对 48 个公开响应地址。平台端点观测不测试登录、账号、媒体播放或地区片库。STUN 样本采用 [RFC 8489](https://www.rfc-editor.org/rfc/rfc8489.html) 的绑定响应。
 
-- `--summary` 保留实时进度和每项一行结论。
-- `--details` 在实时结果之后追加技术报表与原始观测。
+- `--summary` 缩短技术明细。
+- `--details` 展开回程逐跳并追加原始观测。
 - `--json` 输出完整结构化报告，适合导出。
 
 终端中会高亮状态。用 `NO_COLOR=1` 或把输出重定向到文件可获得纯文本。
@@ -93,4 +93,4 @@ Cloudflare 五轮吞吐的有效载荷预算约 200 MiB，其他探测和协议�
 
 脚本不安装软件、不修改系统配置，也不启动常驻服务。部分项目使用已有的可选工具，缺少依赖时会在报告中说明。主动压测会短时间占用 CPU、内存、磁盘或带宽，业务 VPS 建议先用只读模式。
 
-终端输出示例见[实时进度模拟报告](vps_diagnostics_demo_v2.0.0.txt)。分享真实报告前请检查其中的测点名称和监听信息。
+终端输出见[分区模拟报告](vps_diagnostics_demo_v2.1.0.txt)。分享真实报告前请检查其中的测点名称和监听信息。

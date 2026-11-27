@@ -64,7 +64,7 @@ from urllib.parse import parse_qs, urljoin, urlencode, urlsplit
 import zlib
 
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 MIB = 1024 ** 2
 NET_TIMEOUT = 8
 PAGE_LIMIT = 64 * 1024
@@ -1606,8 +1606,19 @@ def bgp_profile(address, family, request):
             validations.append(result("ok", ASN=origin, 验证=state))
         else:
             validations.append(result("unavailable", ASN=origin, 请求=request_info))
+    primary = origins[0]
+    overview, _ = ripe_lookup("as-overview", family, request, resource=f"AS{primary}")
+    identity = {}
+    # Validate the returned resource before presenting its holder or registry.
+    if asn_number(overview.get("resource")) == primary:
+        holder = overview.get("holder")
+        registry = as_dict(overview.get("block")).get("name")
+        if isinstance(holder, str) and holder.strip():
+            identity["ASN登记组织"] = clean(holder, 90)
+        if isinstance(registry, str) and registry.strip():
+            identity["ASN分配机构"] = clean(registry, 60)
     return result("ok", BGP前缀=str(prefix), 起源ASN=origins, RPKI=validations,
-                  未验证起源数=max(0, len(origins) - len(validations)))
+                  未验证起源数=max(0, len(origins) - len(validations)), **identity)
 
 
 def doh_records(name, record_type, family, request):
@@ -2254,9 +2265,10 @@ def ipv6_route_available():
 def carrier_routes(args, family):
     if not args.china_routes:
         return []
-    if not args.deep and not args.china_cities and family != socket.AF_INET6:
+    regional = args.deep or args.read_only
+    if not regional and not args.china_cities and family != socket.AF_INET6:
         return [(label, host, socket.AF_INET, True) for label, host in CHINA_ROUTES]
-    cities = args.china_cities or (tuple(CHINA_CITIES) if args.deep else ("gz",))
+    cities = args.china_cities or (tuple(CHINA_CITIES) if regional else ("gz",))
     kinds = set(FAMILIES.values()) if family == socket.AF_UNSPEC else {family}
     rows = []
     for key in cities:
@@ -3125,7 +3137,7 @@ def routes_report(args, family, workers):
             if args.deep and (done == len(jobs) or done % 3 == 0):
                 report_progress(args, f"回程测点已测 {done}/{len(jobs)}")
     report = {"样本": paths, "说明": "VPS 到目标的路径。中间跳丢包需结合末跳判断。"}
-    if args.deep:
+    if args.deep or args.read_only:
         report_progress(args, "正在核对回程途经的运营商")
         report["ASN查询"] = add_route_origins(paths, family)
     return report
@@ -3294,7 +3306,7 @@ def project_scope(args):
 
 def default_projects(args):
     selected = project_scope(args).copy()
-    if not args.deep:
+    if not (args.deep or args.read_only):
         selected -= {"health", "platforms", "nat"}
         if not args.https_target:
             selected.discard("stability")
@@ -3308,6 +3320,10 @@ def default_projects(args):
                             ("iperf-udp", args.iperf_host or args.iperf_peer)):
             if not target:
                 selected.discard(key)
+        if not (args.inbound_host or args.inbound_http3_url):
+            selected.discard("inbound")
+        if not (args.inbound_host or args.iperf_host or args.iperf_peer):
+            selected.discard("mtu")
     if args.client_only and args.client_proxy_port:
         selected.discard("https-speed")
     if args.read_only:
@@ -3664,6 +3680,7 @@ def demo_report(args, selected):
         net["公网出口"] = {family_label: result("ok", 出口IP=ip)}
         net["IP质量"] = result("partial", 出口列表=[{"IP": ip, "地址族": family_label, "严格评估": quality,
             "路由归属": result("ok", BGP前缀="2001:db8::/32" if args.family == "6" else "198.51.100.0/24", 起源ASN=[64500],
+                            ASN登记组织="示例云服务商", ASN分配机构="示例注册机构",
                             RPKI=[result("ok", ASN=64500, 验证="valid")]),
             "地址数据库": {"IPWho": result("ok", 国家地区="US", 城市="San Jose", 运营商="示例云服务商"),
                         "Proxycheck.io": result("ok", 国家地区="US", 网络类型="Hosting", 标记={"托管": True}),
@@ -3693,7 +3710,7 @@ def demo_report(args, selected):
     if "routes" in selected:
         samples = (("Cloudflare IPv6", 19.8, 0),) if args.family == "6" else (
             ("广东电信", 157.2, 0), ("广东联通", 169.1, 0), ("广东移动", 186.3, 1.7))
-        if args.deep and args.china_routes is not False:
+        if (args.deep or args.read_only) and args.china_routes is not False:
             label = "IPv6" if args.family == "6" else "IPv4"
             samples = tuple((f"{CHINA_CITIES[key][0]}{carrier} {label}", base + offset, 0 if offset != 24 else 1)
                             for key, base in zip(CHINA_CITIES, (155, 149, 157, 182))
@@ -3833,6 +3850,12 @@ def wrap_cell(text, width):
     return lines + [text[start:].strip()]
 
 
+@dataclass(frozen=True)
+class ColoredCell:
+    text: str
+    color: str
+
+
 class TextReport:
     def __init__(self, stream=None):
         self.stream = sys.stdout if stream is None else stream
@@ -3852,24 +3875,27 @@ class TextReport:
             print("  " + line, file=self.stream)
 
     def table(self, headers, rows):
-        rows = [tuple(clean(value) if value is not None else "—" for value in row) for row in rows]
+        rows = [tuple(value if isinstance(value, ColoredCell) else ColoredCell(clean(value) if value is not None else "—", "")
+                      for value in row) for row in rows]
         if not rows:
             return
-        columns = list(zip(headers, *rows))
-        widths = [min(max(map(text_width, column)), self.width - 2) for column in columns]
+        heading = tuple(ColoredCell(value, "1;36") for value in headers)
+        columns = list(zip(heading, *rows))
+        widths = [min(max(text_width(cell.text) for cell in column), self.width - 2) for column in columns]
         budget = self.width - 2 * len(widths)
         while sum(widths) > budget:
             index = widths.index(max(widths))
             widths[index] -= 1
-        colors = {"完成": "32", "命中": "31", "不可用": "31", "部分完成": "33",
-                  "高": "31", "中": "33", "低": "32", "未知": "90", "跳过": "90"}
-        for index, row in enumerate([headers, *rows]):
-            wrapped = [wrap_cell(value, width) for value, width in zip(row, widths)]
+        colors = {"可用": "32", "完成": "32", "命中": "31", "不可用": "31", "部分完成": "33",
+                  "受限": "33", "未测到": "90", "高": "31", "中": "33", "低": "32", "未知": "90",
+                  "未测": "90", "跳过": "90"}
+        for row in (heading, *rows):
+            wrapped = [wrap_cell(cell.text, width) for cell, width in zip(row, widths)]
             for line_index in range(max(map(len, wrapped))):
                 parts = []
-                for value, lines, width in zip(row, wrapped, widths):
+                for cell, lines, width in zip(row, wrapped, widths):
                     text = lines[line_index] if line_index < len(lines) else ""
-                    parts.append(self.style(text, "1" if index == 0 else colors.get(value)) +
+                    parts.append(self.style(text, cell.color or colors.get(cell.text)) +
                                  " " * (width - text_width(text)))
                 print("  " + "  ".join(parts).rstrip(), file=self.stream)
 
@@ -4028,6 +4054,9 @@ def render_ip(view, net, summary_only):
     for row in quality:
         routing = row.get("路由归属", {})
         view.note(" · ".join(filter(None, (f"{row['地址族']} {row['IP']}", routing.get("BGP前缀")))))
+        identity = " · ".join(filter(None, (routing.get("ASN登记组织"), routing.get("ASN分配机构"))))
+        if identity:
+            view.note(f"ASN 登记  {identity}")
         result_row = row["严格评估"]
         dimensions = result_row["分项数据覆盖"]
         covered = sum(item["status"] == "ok" for item in dimensions.values())
@@ -4645,6 +4674,275 @@ class LiveReport:
         self.view.stream.flush()
 
 
+TERMINAL_SECTIONS = (
+    ("基本信息", {"system", "cpu", "memory", "disk", "health"}),
+    ("IP 质量", {"ip"}),
+    ("网络质量", {"dns", "https-speed", "iperf-tcp", "iperf-udp", "stability", "nat", "cf-edge", "cf-dns", "cf-http",
+                  "cf-site", "cf-tunnel", "client-proxy", "inbound", "mtu", "pressure", "websites", "platforms",
+                  "banks", "bank-browser", "smtp", "mail"}),
+    ("回程路由", {"routes"}),
+)
+
+
+def terminal_status(row, http=False):
+    state, why = plain_status(row)
+    labels = {"challenge": "需验证", "denied": "拒绝", "rate_limited": "限速", "tls_error": "安全连接失败",
+              "dns_error": "域名未解析", "tcp_error": "连接失败", "authentication_required": "需认证",
+              "server_error": "服务异常", "maintenance": "维护中", "missing_or_retired": "入口不存在",
+              "legal_restriction": "地区或法律限制", "redirect_unverified": "跳转未核实"}
+    label = labels.get(row.get("status")) or PLAIN_LABELS[state]
+    if http and row.get("status") == "http_ok":
+        label = "能打开"
+    if http and row.get("HTTP") is not None:
+        label += f" {row['HTTP']}"
+    color = "31" if row.get("status") in ("denied", "legal_restriction") else PLAIN_COLORS[state]
+    return ColoredCell(label, color), why
+
+
+def terminal_services(view, net):
+    if sites := net.get("公开服务", []):
+        view.section("网站访问")
+        view.table(("网站", "公开网页"), [(row["站点"], terminal_status(row, http=True)[0]) for row in sites])
+    if platforms := net.get("平台端点", {}).get("结果", []):
+        view.section("平台服务入口")
+        interpretations = {"已到 API，要求认证": "服务有回应，使用需密钥", "取得有效嵌入元数据": "能读取公开内容信息"}
+        view.table(("平台", "地址族", "结果", "观测"), [
+            (row["平台"], row["地址族"], terminal_status(row, http=True)[0], interpretations.get(row["观测"], row["观测"]))
+            for row in platforms])
+    if banks := net.get("银行", {}).get("站点", []):
+        view.section("银行公开入口")
+        rows = []
+        for row in banks:
+            risk = row["匿名访问风险"]
+            home = row.get("公开官网") or skipped("未测")
+            page = row[risk["评估入口"]]
+            observation = "登录控件未核实" if risk["等级"] == "未知" and page["status"] == "http_ok" else None
+            rows.append((row["银行"], terminal_status(home, http=True)[0], terminal_status(page, http=True)[0],
+                         risk["等级"], observation))
+        view.table(("银行", "官网", "登录入口", "匿名风险", "补充观测"), rows)
+        view.note("风险针对本次公开入口测试，账号登录和交易风险仍未知。")
+        browser = [(row["银行"], terminal_status(row["浏览器渲染"], http=True)[0])
+                   for row in banks if row.get("浏览器渲染", {}).get("status") not in (None, "skipped")]
+        view.table(("银行", "浏览器实测"), browser)
+
+
+def terminal_cloudflare(view, cloudflare):
+    protocols = []
+    for family, tests in cloudflare.get("地址族", {}).items():
+        edge = tests.get("边缘Trace")
+        if edge is not None:
+            value, _ = terminal_status(edge)
+            info = " / ".join(filter(None, (edge.get("边缘节点"), f"WARP {edge['WARP']}" if edge.get("WARP") else None)))
+            protocols.append((family, "边缘连接", value, info or None))
+        for name, data in tests.get("DNS协议", {}).items():
+            protocols.append((family, "DNS / " + name, terminal_status(data)[0], None))
+        for key, name in (("HTTP2", "HTTP/2"), ("HTTP3", "HTTP/3")):
+            if key in tests:
+                status, reason = terminal_status(tests[key])
+                protocols.append((family, name, status, reason if status.text == "未测" else None))
+    for title, data in (("自有站点", cloudflare.get("自有站点")),
+                        ("Tunnel 本地指标", cloudflare.get("Tunnel", {}).get("本地指标"))):
+        if data:
+            protocols.append(("—", title, terminal_status(data)[0], data.get("原因")))
+    if protocols:
+        view.section("Cloudflare")
+        view.table(("地址族", "项目", "结果", "观测"), protocols)
+
+
+CARRIER_LABEL = re.compile(r"(.+?)(电信|联通|移动)(?: (IPv[46]))?")
+
+
+def terminal_routes(view, routes, summary_only, details):
+    samples = routes.get("样本", [])
+    if not samples:
+        view.note("本轮没有获得回程测点结果。")
+        return
+    cities, other = {}, []
+    trace_rows = []
+    for row in samples:
+        label = row["目标"]
+        ping = row.get("ICMP", row)
+        latency = ping.get("中位_ms")
+        loss = ping.get("丢包百分比")
+        color = "90" if latency is None else "33" if loss else "32"
+        delay = "未回包" if latency is None else f"{latency:.1f} ms"
+        loss_note = f" / {loss:g}%" if loss is not None else ""
+        matched = CARRIER_LABEL.fullmatch(label)
+        if matched:
+            city, carrier, family = matched.groups()
+            cities.setdefault((city, family or "IPv4"), {})[carrier] = ColoredCell(delay + loss_note, color)
+        else:
+            other.append((label, ColoredCell(delay, color), measure(loss, "%")))
+        if row.get("追踪方式"):
+            hops = [hop for hop in row.get("逐跳", []) if hop.get("IP")]
+            path = []
+            for hop in hops:
+                origin = "/".join(f"AS{asn}" for asn in hop.get("ASN", []))
+                if origin and (not path or path[-1] != origin):
+                    path.append(origin)
+            traced = row.get("逐跳", [])
+            conclusion = ("已到目标" if row.get("追踪到达目标") else "末跳未回应") if traced else "未取得追踪"
+            trace_rows.append((label, f"{len(hops)}/{len(traced)}", conclusion, " → ".join(path) or "未取得 ASN"))
+    if cities:
+        view.section("三网延迟 / 掉包")
+        carriers = ("电信", "联通", "移动")
+        view.table(("城市", "地址族", *carriers), [(city, family, *(results.get(operator) for operator in carriers))
+                                                     for (city, family), results in cities.items()])
+    view.table(("其他测点", "中位延迟", "掉包"), other)
+    if not summary_only and trace_rows:
+        view.section("回程路径")
+        view.table(("测点", "回应跳/总跳", "追踪结果", "观测到的 ASN 路径"), trace_rows)
+        if coverage := routes.get("ASN查询"):
+            view.note(f"公网跳点归属已核实 {coverage['取得ASN数']}/{coverage['公开跳点IP数']} 个；中间跳未回应不等于终点掉包。")
+    if details:
+        for row in samples:
+            if hops := row.get("逐跳", []):
+                view.section(f"{row['目标']} · {row.get('追踪方式', '追踪')}")
+                view.table(("跳", "回应 IP", "ASN", "耗时", "掉包"), [
+                    (hop["跳"], hop.get("IP"), "/".join(f"AS{asn}" for asn in hop.get("ASN", [])) or None,
+                     measure(hop.get("平均_ms", hop.get("单次_ms")), " ms"), measure(hop.get("跳点丢包百分比"), "%"))
+                    for hop in hops])
+
+
+class TerminalReport:
+    def __init__(self, args, stream=None):
+        self.args = args
+        self.view = TextReport(stream)
+        self.stream = self.view.stream
+        self.lock = threading.Lock()
+        self.pending = [(title, keys & args.selected_projects) for title, keys in TERMINAL_SECTIONS
+                        if keys & args.selected_projects]
+        self.completed, self.active = {}, {}
+        self.report = {"网络": {}}
+        self.drawing = False
+        self.stopped = False
+        self.basic_started = False
+        mode = "模拟数据" if args.demo else "深度检测" if args.deep else "只读巡检" if args.read_only else "普通检测"
+        self.banner("VPS 综合体检报告")
+        self.view.note(f"v{VERSION}  ·  {mode}  ·  共 {len(args.selected_projects)} 项")
+        self.stream.flush()
+
+    def banner(self, title):
+        remaining = max(2, self.view.width - text_width(title) - 2)
+        left = remaining // 2
+        print("\n" + self.view.style("=" * left + " " + title + " " + "=" * (remaining - left), "1;36"), file=self.stream)
+
+    def clear(self):
+        if self.drawing:
+            self.stream.write("\r\x1b[2K")
+            self.drawing = False
+
+    def progress(self, hint=""):
+        if not self.view.color or self.args.demo or self.stopped:
+            return
+        self.clear()
+        done, total = len(self.completed), len(self.args.selected_projects)
+        active = hint or (PLAIN_NAMES[next(reversed(self.active))] if self.active else "正在整理")
+        label = f"检测 {done}/{total}（{done * 100 // total}%） ·  {active}"
+        self.stream.write(self.view.style(wrap_cell(label, self.view.width - 1)[0], "90"))
+        self.stream.flush()
+        self.drawing = True
+
+    def begin(self, key):
+        with self.lock:
+            if key in self.args.selected_projects and key not in self.completed:
+                self.active[key] = None
+                self.progress()
+
+    def message(self, text):
+        with self.lock:
+            self.progress(text)
+
+    def finish(self, key, data):
+        with self.lock:
+            if key not in self.args.selected_projects or key in self.completed:
+                return
+            project = next(row for row in project_results(data, self.args, {key}) if row["参数名"] == key)
+            state, _, _, _ = plain_project(key, data, project)
+            self.completed[key] = state
+            self.active.pop(key, None)
+            self.report.update({field: value for field, value in data.items() if field != "网络"})
+            net = self.report["网络"]
+            for field, value in data.get("网络", {}).items():
+                if field == "Cloudflare":
+                    merge_cloudflare(net.setdefault(field, {}), value)
+                else:
+                    net[field] = value
+            if self.pending and self.pending[0][0] == "基本信息" and key in self.pending[0][1]:
+                self.clear()
+                if not self.basic_started:
+                    self.banner("基本信息")
+                    self.basic_started = True
+                self.render_basic(key)
+            while self.pending and self.pending[0][1] <= self.completed.keys():
+                title, _ = self.pending.pop(0)
+                if title != "基本信息":
+                    self.clear()
+                    self.render_section(title)
+            if self.pending:
+                self.progress()
+            self.stream.flush()
+
+    def render_basic(self, key):
+        view, report = self.view, self.report
+        if key == "system":
+            render_hardware(view, {"系统概况": report.get("系统概况", {})}, self.args.summary)
+        elif key == "health":
+            render_health(view, {"系统健康": report.get("系统健康", {})}, {}, self.args.summary)
+        elif key == "disk":
+            disk = report.get("磁盘基准", {})
+            if disk.get("顺序读取_MiB_s") is not None or disk.get("顺序写入含同步_MiB_s") is not None:
+                render_hardware(view, {"磁盘基准": disk}, self.args.summary)
+        else:
+            data = report.get("CPU与内存基准", {})
+            metrics = (("单核 SHA-256", "CPU单线程_SHA256_MiB_s"), ("多核 SHA-256", "CPU并行_SHA256_MiB_s"),
+                       ("压缩 DEFLATE", "CPU并行_DEFLATE_MiB_s")) if key == "cpu" else (("内存复制", "内存复制_MiB_s"),)
+            if rows := [(title, measure(data[field], " MiB/s")) for title, field in metrics if data.get(field) is not None]:
+                view.section("CPU 测试" if key == "cpu" else "内存测试")
+                view.table(("项目", "实测速率"), rows)
+
+    def render_section(self, title):
+        view, report, net = self.view, self.report, self.report["网络"]
+        self.banner(title)
+        if title == "IP 质量":
+            render_ip(view, net, self.args.summary)
+        elif title == "网络质量":
+            telemetry = {key: value for key, value in net.items() if key not in ("公开服务", "延迟及回程")}
+            render_network(view, telemetry, self.args.summary)
+            render_nat(view, net.get("UDP映射", {}))
+            terminal_cloudflare(view, net.get("Cloudflare", {}))
+            terminal_services(view, net)
+            render_connections(view, net)
+            render_mail(view, net.get("邮件协议", {}))
+            if "pressure" in self.completed:
+                render_health(view, {key: value for key, value in report.items() if key != "系统健康"}, net, self.args.summary)
+            for note in net.get("地址族说明", {}).values():
+                view.note(note)
+        else:
+            terminal_routes(view, net.get("延迟及回程", {}), self.args.summary, self.args.details)
+
+    def close(self, report):
+        self.stopped = True
+        for key in PROJECT_NAMES:
+            self.finish(key, report)
+        self.clear()
+        self.banner("检测汇总")
+        counts = Counter(self.completed.values())
+        totals = " / ".join(f"{label} {counts[key]} 项" for key, label in PLAIN_LABELS.items() if counts[key])
+        self.view.note(f"{totals}  ·  耗时 {report['耗时_秒']:g} 秒")
+        omitted = [PLAIN_NAMES[key] for key, state in self.completed.items() if state in ("unknown", "skipped")]
+        if omitted:
+            self.view.note("本轮未测或未取得结果 · " + "、".join(omitted))
+        self.stream.flush()
+
+    def interrupt(self):
+        with self.lock:
+            self.stopped = True
+            self.clear()
+            self.view.note("检测已停止。已完成的分区保留在上方。")
+            self.stream.flush()
+
+
 REPORT_STYLE = """
 :root{color-scheme:dark;--page:#0b111c;--panel:#131d2c;--panel-soft:#182438;--line:#2a3a52;
 --text:#edf3fb;--muted:#a8b8ce;--accent:#77ddca;--blue:#98baff;--green:#81e4ae;--amber:#ffd183;--grey:#bcc8da}
@@ -5258,6 +5556,9 @@ def smoke_ip_quality(check, live, live_request):
                             v6: ("2600:1900:8000::/44", "15169")}
                 prefix, origin = prefixes[address]
                 return reply({"status": "ok", "data": {"prefix": prefix, "asns": [origin]}})
+            if "as-overview" in parsed.path:
+                return reply({"status": "ok", "data": {"resource": args["resource"][0], "holder": "Example Network",
+                                                       "block": {"name": "Example RIR"}}})
             state = "invalid_asn" if args["resource"] == ["64501"] else "valid"
             return reply({"status": "ok", "data": {"status": state}})
         if parsed.hostname == "ipwho.is":
@@ -5299,6 +5600,7 @@ def smoke_ip_quality(check, live, live_request):
     check(first["严格评估"]["Proxycheck风险分_0至100"], 100)
     check(first["位置交叉核对"]["是否存在国家地区分歧"], True)
     check(first["路由归属"]["RPKI"][0]["验证"], "invalid_asn")
+    check(first["路由归属"]["ASN登记组织"], "Example Network")
     check(first["反向DNS"]["反向DNS"][0]["正向解析回原IP"], True)
     check(rows[alt]["严格评估"]["邮件仅PBL"], True)
     check(rows[alt]["严格评估"]["滥用与威胁证据"], [])
@@ -5783,6 +6085,51 @@ def smoke_html_report(check):
     print("网页报告通过  所选分区、HTML 转义、IP 遮挡、逐跳记录与独立输出。")
 
 
+def smoke_terminal_report(check):
+    from unittest.mock import patch
+
+    args = parser().parse_args(["--demo", "--deep", "--tests", "system,cpu,ip,banks,cf-http,routes"])
+    args.selected_projects = parse_project_selection(args.tests, args)
+    report = make_report(args)
+    output = io.StringIO()
+    view = TerminalReport(args, stream=output)
+    view.finish("system", report)
+    check(("系统与硬件" in output.getvalue(), "CPU 测试" in output.getvalue()), (True, False))
+    view.finish("ip", report)
+    check("= IP 质量 =" in output.getvalue(), False)
+    view.finish("cpu", report)
+    view.close(report)
+    text = output.getvalue()
+    positions = [text.index("= " + title + " =") for title in ("基本信息", "IP 质量", "网络质量", "回程路由", "检测汇总")]
+    check(positions, sorted(positions))
+    for sample in ("北京", "电信", "0%", "Wells Fargo", "拒绝 403", "登录控件未核实", "HTTP/3", "ASN 登记"):
+        check(sample in text, True)
+    check((text.count("= 基本信息 ="), "[####" in text, "正在测" in text, "\x1b" in text), (1, False, False, False))
+    check(max(map(text_width, text.splitlines())) <= 80, True)
+
+    class TestTTY(io.StringIO):
+        def isatty(self):
+            return True
+
+    live_args = parser().parse_args(["--read-only", "--tests", "system"])
+    live_args.selected_projects = {"system"}
+    tty = TestTTY()
+    with patch.dict(os.environ, TERM="xterm"):
+        with patch.object(shutil, "get_terminal_size", return_value=os.terminal_size((68, 32))):
+            view = TerminalReport(live_args, stream=tty)
+            view.view.color = True
+            view.begin("system")
+            view.message("读取配置")
+            view.finish("system", report)
+            view.close(report)
+    raw = tty.getvalue()
+    check(("\r\x1b[2K" in raw, raw.index("检测 0/1") < raw.index("系统与硬件")), (True, True))
+    check(("inbound" in default_projects(live_args), "mtu" in default_projects(live_args)), (False, False))
+    live_args.china_routes = True
+    check(len(carrier_routes(live_args, socket.AF_INET)), 12)
+    print("分区终端通过  配置即时输出、顺序、对齐、银行状态、三网矩阵和单行进度。")
+
+
 def smoke_test(live=False, live_request=https_request):
     def check(actual, expected):
         if actual != expected:
@@ -5874,6 +6221,7 @@ def smoke_test(live=False, live_request=https_request):
     smoke_evidence_report(check)
     smoke_live_report(check)
     smoke_html_report(check)
+    smoke_terminal_report(check)
     configs = parser().parse_args(["--offline", "--disk-mib", "1", "--bench-seconds", "1"])
     check(configs.china_routes, None)
     before = set(configs.disk_dir.iterdir())
@@ -5930,12 +6278,15 @@ def main():
     if not args.demo and args.selected_projects & {"system", "disk"} and not args.disk_dir.is_dir():
         cli.error("--disk-dir 必须指向现有目录")
     if not args.json:
-        args.live_report = LiveReport(args, stream=sys.stderr if args.html else None)
+        args.live_report = LiveReport(args, stream=sys.stderr) if args.html else TerminalReport(args)
     try:
         report = make_report(args)
     except KeyboardInterrupt:
         if not args.json:
-            args.live_report.message("已停止。上面已完成的结果仍可查看。")
+            if args.html:
+                args.live_report.message("已停止。上面已完成的结果仍可查看。")
+            else:
+                args.live_report.interrupt()
         return 130
     if args.json:
         render(report, as_json=True)
@@ -5944,7 +6295,8 @@ def main():
         if args.html:
             print(render_html(report, full_ips=args.html_full_ips))
         elif args.details:
-            render(report, as_json=False, show_details=True)
+            TextReport().section("原始观测")
+            render_tree(report)
     return 0
 
 
