@@ -6,7 +6,8 @@
   python3 -B vps_diagnostics.py --read-only
   python3 -B vps_diagnostics.py --menu
   python3 -B vps_diagnostics.py --tests ip,dns,banks,cf-edge
-  python3 -B vps_diagnostics.py --demo --summary
+  python3 -B vps_diagnostics.py --demo
+  python3 -B vps_diagnostics.py --details
   python3 -B vps_diagnostics.py --offline
   python3 -B vps_diagnostics.py --ip-only --json
   python3 -B vps_diagnostics.py --json --bank-region hk --route 家宽=你的公网IP
@@ -54,11 +55,12 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from urllib.parse import parse_qs, urljoin, urlencode, urlsplit
 import zlib
 
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 MIB = 1024 ** 2
 NET_TIMEOUT = 8
 PAGE_LIMIT = 64 * 1024
@@ -2812,8 +2814,11 @@ def demo_report(args, selected):
               "运行保护": {"只读巡检": args.read_only, "说明": "演示不联网，不启动浏览器，不执行基准。"},
               "耗时_秒": 0.0, "网络": {}}
     if "system" in selected:
-        report["系统概况"] = {"系统": "Debian 12", "架构": "x86_64", "进程可用的逻辑CPU数": 2,
-                           "内存": {"MemTotal": "2 GiB"}, "容量": {"当前用户可用_GiB": 36.8}}
+        report["系统概况"] = {"系统": "Ubuntu 24.04 LTS", "架构": "x86_64", "CPU": "AMD EPYC 7B13",
+                           "进程可用的逻辑CPU数": 2, "内存": {"MemTotal": "2097152 kB", "MemAvailable": "1572864 kB"},
+                           "容量": {"总量_GiB": 48, "当前用户可用_GiB": 36.8},
+                           "虚拟化": result("ok", 输出=["kvm"]), "TCP": {"拥塞控制": "bbr"},
+                           "运行时长_小时": 71.2, "负载_1_5_15分钟": ["0.04", "0.07", "0.09"]}
     if selected & {"cpu", "memory"}:
         parts = {key: skipped("只读巡检") if args.read_only else result("ok") for key in ("cpu", "memory") if key in selected}
         speeds = {}
@@ -2924,83 +2929,299 @@ def render_tree(value, indent=""):
                 print(f"{indent}- {item}")
 
 
-def render(report, as_json, summary_only=False):
+def cell_width(char):
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
+def text_width(text):
+    return sum(map(cell_width, text))
+
+
+def wrap_cell(text, width):
+    lines, start, length = [], 0, 0
+    for index, char in enumerate(text):
+        size = cell_width(char)
+        if length + size > width:
+            lines.append(text[start:index].strip())
+            start, length = index, 0
+        length += size
+    return lines + [text[start:].strip()]
+
+
+class TextReport:
+    def __init__(self):
+        terminal = sys.stdout.isatty()
+        self.width = max(40, min(100, shutil.get_terminal_size().columns)) if terminal else 80
+        self.color = terminal and "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
+
+    def style(self, text, code):
+        return f"\x1b[{code}m{text}\x1b[0m" if self.color and code else text
+
+    def section(self, title):
+        divider = "─" * (self.width - text_width(title) - 4)
+        print("\n" + self.style(f"── {title} {divider}", "1;36"))
+
+    def note(self, text):
+        for line in wrap_cell(clean(text, 1000), self.width - 2):
+            print("  " + line)
+
+    def table(self, headers, rows):
+        rows = [tuple(clean(value) if value is not None else "—" for value in row) for row in rows]
+        if not rows:
+            return
+        columns = list(zip(headers, *rows))
+        widths = [min(max(map(text_width, column)), self.width - 2) for column in columns]
+        budget = self.width - 2 * len(widths)
+        while sum(widths) > budget:
+            index = widths.index(max(widths))
+            widths[index] -= 1
+        colors = {"完成": "32", "命中": "31", "不可用": "31", "部分完成": "33",
+                  "高": "31", "中": "33", "低": "32", "未知": "90", "跳过": "90"}
+        for index, row in enumerate([headers, *rows]):
+            wrapped = [wrap_cell(value, width) for value, width in zip(row, widths)]
+            for line_index in range(max(map(len, wrapped))):
+                parts = []
+                for value, lines, width in zip(row, wrapped, widths):
+                    text = lines[line_index] if line_index < len(lines) else ""
+                    parts.append(self.style(text, "1" if index == 0 else colors.get(value)) +
+                                 " " * (width - text_width(text)))
+                print("  " + "  ".join(parts).rstrip())
+
+
+def measure(value, unit):
+    return f"{value:g}{unit}" if value is not None else "—"
+
+
+def memory_size(value):
+    match = re.fullmatch(r"(\d+) kB", value or "")
+    if not match:
+        return value
+    mib = int(match[1]) / 1024
+    return f"{mib / 1024:.2f} GiB" if mib >= 1024 else f"{mib:.2f} MiB"
+
+
+def status_text(row):
+    state = row.get("status")
+    return STATUS_ZH.get(state, state) if state else "—"
+
+
+def render_hardware(view, report, summary_only):
+    system = report.get("系统概况")
+    if system:
+        view.section("系统与硬件")
+        memory, capacity = system.get("内存", {}), system.get("容量", {})
+        rows = [
+            ("操作系统", " · ".join(filter(None, (system.get("系统"), system.get("架构"))))),
+            ("CPU 型号", system.get("CPU")),
+            ("逻辑 CPU", system.get("进程可用的逻辑CPU数")),
+            ("内存总量", memory_size(memory.get("MemTotal"))),
+            ("磁盘总量", measure(capacity.get("总量_GiB"), " GiB")),
+            ("磁盘可用", measure(capacity.get("当前用户可用_GiB"), " GiB")),
+            ("TCP 拥塞控制", system.get("TCP", {}).get("拥塞控制")),
+            ("虚拟化", ", ".join(system.get("虚拟化", {}).get("输出", []))),
+        ]
+        if not summary_only:
+            rows.extend((("内存可用", memory_size(memory.get("MemAvailable"))), ("内核", system.get("内核")),
+                         ("在线时长", measure(system.get("运行时长_小时"), " 小时")),
+                         ("负载 1/5/15 分钟", " / ".join(system.get("负载_1_5_15分钟", [])))))
+        view.table(("项目", "观测"), [row for row in rows if row[1] not in (None, "", "—")])
+    local = report.get("CPU与内存基准", {})
+    disk = report.get("磁盘基准", {})
+    pressure = report.get("本机测试阶段资源争抢", {})
+    rows = [(label, measure(local[key], " MiB/s")) for key, label in (
+        ("CPU单线程_SHA256_MiB_s", "CPU 单线程 SHA-256"), ("CPU并行_SHA256_MiB_s", "CPU 并行 SHA-256"),
+        ("内存复制_MiB_s", "内存复制")) if local.get(key) is not None]
+    if disk.get("status") == "ok":
+        rows.extend((("磁盘顺序读", measure(disk.get("顺序读取_MiB_s"), " MiB/s")),
+                     ("磁盘顺序写（含同步）", measure(disk.get("顺序写入含同步_MiB_s"), " MiB/s"))))
+        if not summary_only:
+            random_io = disk.get("随机4KiB_单队列", {})
+            rows.extend((("磁盘 4 KiB 随机读", measure(random_io.get("读取_IOPS"), " IOPS")),
+                         ("磁盘 4 KiB 随机写（含末尾同步）", measure(random_io.get("写入含末尾同步_IOPS"), " IOPS")),
+                         ("4 KiB 写入并同步 P95", measure(disk.get("单次4KiB写入加fsync延迟_ms", {}).get("P95"), " ms"))))
+    if pressure.get("CPU被宿主机抢占百分比") is not None:
+        rows.append(("测试期间 CPU 被宿主机抢占", measure(pressure["CPU被宿主机抢占百分比"], "%")))
+    if rows:
+        view.section("本机性能")
+        view.table(("指标", "实测数值"), [row for row in rows if row[1] != "—"])
+
+
+def render_ip(view, net, summary_only):
+    exits = net.get("公网出口", {})
+    if not exits:
+        return
+    view.section("公网出口与 IP 信誉")
+    quality_report = net.get("IP质量", {})
+    quality = quality_report.get("出口列表", [])
+    checked_families = {row["地址族"] for row in quality}
+    for label, observed in exits.items():
+        if label not in checked_families:
+            view.note(f"{label}  {observed.get('出口IP') or '未观测到公网出口'}  ·  {status_text(observed)}")
+    for row in quality:
+        routing = row.get("路由归属", {})
+        origins = " / ".join(f"AS{asn}" for asn in routing.get("起源ASN", []))
+        view.note("  ·  ".join(filter(None, (f"{row['地址族']}  {row['IP']}", origins, routing.get("BGP前缀")))))
+        result_row = row["严格评估"]
+        dimensions = result_row["分项数据覆盖"]
+        covered = sum(item["status"] == "ok" for item in dimensions.values())
+        view.note(f"{result_row['结论']}  ·  分项覆盖 {covered}/{len(dimensions)}")
+        if not summary_only:
+            view.table(("证据", "观测结果"), [(key, status_text(value)) for key, value in dimensions.items()])
+            for missing in result_row.get("数据缺失", []):
+                view.note(f"未核实 · {missing}")
+    if not summary_only and quality_report.get("数据来源署名"):
+        view.note(quality_report["数据来源署名"])
+
+
+def render_banks(view, bank, summary_only):
+    view.section("银行公开入口")
+    sites = bank.get("站点", [])
+    if not sites:
+        view.note("本次未配置银行入口。")
+        return
+    counts = Counter(site["匿名访问风险"]["level"] for site in sites)
+    view.note("匿名访问风险  " + "  /  ".join(f"{label} {counts[level]}" for level, label in BANK_RISK_LABELS.items()))
+    states = {"challenge": "遇到验证页", "denied": "拒绝访问", "rate_limited": "请求限速",
+              "tls_error": "TLS 失败", "maintenance": "维护或服务暂不可用"}
+    rows = []
+    for site in sites:
+        risk = site["匿名访问风险"]
+        page = site[risk["评估入口"]]
+        home = site.get("公开官网", {})
+        browser = site.get("浏览器渲染", {})
+        state = page["status"]
+        observation = states.get(state, status_text(page))
+        if state == "http_ok":
+            if risk["评估入口"] == "匿名登录入口":
+                controls = page.get("HTML登录控件", [])
+                observation = "、".join(controls) if controls else "未确认登录控件"
+            else:
+                observation = page.get("观测证据", {}).get("请求结果") or observation
+        if not summary_only:
+            http_risk = site["HTTP 层访问风险"]["等级"]
+            if http_risk != risk["等级"]:
+                observation += " · HTTP 层风险 " + http_risk
+            browser_risk = browser.get("匿名浏览器访问风险")
+            if browser_risk:
+                observation += " · 浏览器风险 " + browser_risk["等级"]
+        rows.append((site["银行"], home.get("HTTP") if home.get("HTTP") is not None else status_text(home),
+                     page.get("HTTP"), risk["等级"], observation))
+    view.table(("银行", "官网", "入口", "风险", "入口观测"), rows)
+    view.note("风险级别对应本次匿名入口观测。账户登录、交易和设备风控仍未知。")
+
+
+def render_network(view, net):
+    routes = net.get("延迟及回程", {}).get("样本", [])
+    if routes:
+        view.section("回程与延迟")
+        view.table(("测点", "中位延迟", "丢包", "结果"), [
+            (row["目标"], measure(ping.get("中位_ms"), " ms"), measure(ping.get("丢包百分比"), "%"),
+             status_text(ping)) for row in routes for ping in [row.get("ICMP", row)]])
+    speed = net.get("HTTPS吞吐", net.get("直连HTTPS吞吐", {}))
+    iperf = net.get("iperf3吞吐", net.get("持续双向与UDP", {}))
+    tcp = as_list(iperf.get("TCP"))
+    udp = as_list(iperf.get("UDP"))
+    if speed.get("status") not in (None, "skipped") or tcp or udp:
+        view.section("网络吞吐")
+        if speed.get("status") not in (None, "skipped"):
+            view.table(("测点", "下载", "上传", "结果"), [
+                (speed.get("端点", "Cloudflare HTTPS"), measure(speed.get("下载中位_Mbps"), " Mbps"),
+                 measure(speed.get("上传中位_Mbps"), " Mbps"), status_text(speed))])
+        if tcp:
+            view.table(("iperf3 TCP", "接收速率", "重传", "结果"), [
+                (row["方向"], measure(row.get("接收端_Mbps"), " Mbps"), row.get("TCP重传"), status_text(row)) for row in tcp])
+        if udp:
+            view.table(("iperf3 UDP", "负载 B", "丢包", "抖动", "结果"), [
+                (row["方向"], row.get("报文负载字节"), measure(row.get("UDP丢包百分比"), "%"),
+                 measure(row.get("UDP抖动_ms"), " ms"), status_text(row)) for row in udp])
+    sites = net.get("公开服务", [])
+    if sites:
+        view.section("公开网站")
+        view.table(("站点", "HTTP", "观测"), [(row["站点"], row.get("HTTP"), status_text(row)) for row in sites])
+    dns = net.get("DNS", {})
+    if dns:
+        view.section("DNS 解析")
+        view.table(("查询方式", "耗时", "结果"), [
+            (name.replace("_", " "), measure(row.get("耗时_ms"), " ms"), status_text(row))
+            for name, row in dns.items() if isinstance(row, dict)])
+
+
+def render_cloudflare(view, cloudflare):
+    view.section("Cloudflare")
+    rows = []
+    for family, row in cloudflare.get("地址族", {}).items():
+        trace = row.get("边缘Trace")
+        if trace is not None:
+            rows.append((family, "边缘 / WARP", f"{trace.get('边缘节点') or '—'} / {trace.get('WARP') or '—'}",
+                         status_text(trace)))
+        for key, protocol in (("HTTP2", "HTTP/2"), ("HTTP3", "HTTP/3")):
+            if key in row:
+                data = row[key]
+                rows.append((family, protocol, data.get("实际协商协议") or data.get("原因"), status_text(data)))
+        for kind, data in row.get("DNS协议", {}).items():
+            rows.append((family, f"DNS {kind}", measure(data.get("耗时_ms"), " ms"), status_text(data)))
+    site = cloudflare.get("自有站点")
+    if site:
+        rows.append(("—", "自有站点", site.get("主机") or site.get("原因"), status_text(site)))
+    tunnel = cloudflare.get("Tunnel", {}).get("本地指标")
+    if tunnel:
+        info = f"就绪 HTTP {tunnel['就绪HTTP']}" if tunnel.get("就绪HTTP") is not None else tunnel.get("原因")
+        rows.append(("—", "Tunnel 本地指标", info, status_text(tunnel)))
+    view.table(("地址族", "项目", "观测", "结果"), rows)
+
+
+def render_connections(view, net):
+    inbound = net.get("公网入站和监听", net.get("公网入站对照", {}))
+    checks = [(label, inbound[key]) for key, label in (("本机监听", "本机监听"),
+              ("显式目标TCP连接", "TCP 入站"), ("显式HTTPS服务QUIC", "HTTPS/3 入站")) if key in inbound]
+    checks.extend((label, net[key]) for key, label in (("路径MTU", "路径 MTU"), ("SMTP出站", "SMTP 出站"),
+                  ("客户端代理端到端", "客户端代理")) if key in net)
+    rows = []
+    for label, row in checks:
+        if row.get("status") == "skipped":
+            continue
+        value = next((measure(row[key], unit) for key, unit in (("最大已观测通过的IP包字节", " 字节"),
+                      ("TCP连接_ms", " ms")) if row.get(key) is not None), None)
+        if label == "本机监听" and row.get("status") == "ok":
+            value = f"{len(row.get('输出', []))} 条监听记录"
+        rows.append((label, value or row.get("Trace", {}).get("出口IP") or row.get("目标"), status_text(row)))
+    if rows:
+        view.section("端口与连接")
+        view.table(("项目", "观测", "结果"), rows)
+
+
+def render(report, as_json, summary_only=False, show_details=False):
     if as_json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return
-    print(f"VPS 综合诊断 {VERSION}  ·  {report['网络模式']}")
-    outcomes = report.get("项目结果", [])
-    if outcomes:
-        counts = Counter(row["status"] for row in outcomes)
-        results = " / ".join(f"{STATUS_ZH[key]} {counts[key]}" for key in ("ok", "partial", "unavailable", "skipped", "not_selected") if counts[key])
-        print(f"项目汇总  已选 {len(outcomes) - counts['not_selected']}  ·  {results}  ·  耗时 {report['耗时_秒']:g} 秒")
-        for row in outcomes:
-            if row["status"] != "not_selected":
-                reason = f"  {row['原因']}" if "原因" in row else ""
-                print(f"  {row['编号']:02}  {STATUS_ZH.get(row['status'], row['status'])}  {row['项目']}{reason}")
-        excluded = [str(row["编号"]) for row in outcomes if row["status"] == "not_selected"]
-        if excluded:
-            print("未选项目编号  " + ", ".join(excluded))
-    for row in report["网络"].get("IP质量", {}).get("出口列表", []):
-        summary = row["严格评估"]
-        dimensions = summary["分项数据覆盖"]
-        covered = sum(row["status"] == "ok" for row in dimensions.values())
-        print(f"{row['地址族']} {row['IP']}  {summary['结论']}  （分项覆盖 {covered}/{len(dimensions)}）")
-    system = report.get("系统概况", {})
-    if system:
-        print(f"系统  {system.get('系统', '')} · {system.get('架构', '')} · "
-              f"{system.get('进程可用的逻辑CPU数', '?')} 逻辑 CPU · 内存 {system.get('内存', {}).get('MemTotal') or '未知'}")
-    local = report.get("CPU与内存基准", {})
-    for key, title in (("CPU单线程_SHA256_MiB_s", "CPU 单线程 SHA-256"), ("CPU并行_SHA256_MiB_s", "CPU 并行 SHA-256"),
-                       ("内存复制_MiB_s", "内存复制")):
-        if local.get(key) is not None:
-            print(f"{title}  {local[key]:g} MiB/s")
-    disk = report.get("磁盘基准", {})
-    if disk.get("status") == "ok":
-        print(f"磁盘  顺序写 {disk['顺序写入含同步_MiB_s']:g} / 读 {disk['顺序读取_MiB_s']:g} MiB/s")
+    view = TextReport()
+    print(view.style(f"VPS 综合诊断 v{report['版本']}", "1;36"))
+    mode = report["网络模式"]
+    if report["运行保护"].get("只读巡检"):
+        mode += "  ·  只读巡检"
+    view.note(mode)
+    selected = [row for row in report["项目结果"] if row["status"] != "not_selected"]
+    counts = Counter(row["status"] for row in selected)
+    results = "  /  ".join(f"{STATUS_ZH.get(key, key)} {count}" for key, count in counts.items())
+    view.note(f"项目汇总  已选 {len(selected)}  ·  {results}  ·  耗时 {report['耗时_秒']:g} 秒")
     net = report["网络"]
-    speed = net.get("HTTPS吞吐", net.get("直连HTTPS吞吐", {}))
-    if speed.get("下载中位_Mbps") is not None or speed.get("上传中位_Mbps") is not None:
-        def show_rate(metric):
-            value = speed.get(metric)
-            return f"{value:g} Mbps" if value is not None else "未知"
-        print(f"HTTPS 吞吐  下载 {show_rate('下载中位_Mbps')} / 上传 {show_rate('上传中位_Mbps')}")
-    for route in net.get("延迟及回程", {}).get("样本", []):
-        icmp = route.get("ICMP", {})
-        if icmp.get("中位_ms") is not None:
-            print(f"回程 {route['目标']}  中位 {icmp['中位_ms']:g} ms / 丢包 {icmp.get('丢包百分比', 0):g}%")
-    bank = report["网络"].get("银行", {})
-    sites = bank.get("站点", [])
-    counts = Counter(site["匿名访问风险"]["level"] for site in sites)
-    if counts:
-        summary = " / ".join(f"{label} {counts[level]}" for level, label in BANK_RISK_LABELS.items() if counts[level])
-        print(f"银行匿名访问风险  {summary}")
-        for site in sites:
-            risk = site["匿名访问风险"]
-            page = site[risk["评估入口"]]
-            http_risk = site["HTTP 层访问风险"]
-            browser = site.get("浏览器渲染", {}).get("匿名浏览器访问风险")
-            extra = f" / 浏览器 {browser['等级']}" if browser else ""
-            print(f"  {site['银行']}  HTTP 层 {http_risk['等级']} / 入口 {risk['等级']}"
-                  f"{extra}  {bank_response_label(page)}  {risk['依据']}")
-    cloudflare = report["网络"].get("Cloudflare", {})
-    for label, row in cloudflare.get("地址族", {}).items():
-        fields = []
-        if "边缘Trace" in row:
-            trace = row["边缘Trace"]
-            fields.extend([f"PoP {trace.get('边缘节点') or '未知'}", f"WARP {trace.get('WARP') or '未知'}"])
-        for key, display in (("HTTP2", "HTTP/2"), ("HTTP3", "HTTP/3")):
-            if key in row:
-                state = row[key]["status"]
-                fields.append(f"{display} {STATUS_ZH.get(state, state)}")
-        if "DNS协议" in row:
-            states = row["DNS协议"]
-            fields.append("DNS " + ", ".join(f"{kind} {STATUS_ZH.get(data['status'], data['status'])}" for kind, data in states.items()))
-        if fields:
-            print(f"Cloudflare {label}  " + " / ".join(fields))
-    if not summary_only:
-        print("\n详细观测")
-        render_tree({key: value for key, value in report.items() if key != "项目结果"})
+    render_hardware(view, report, summary_only)
+    render_ip(view, net, summary_only)
+    if "银行" in net:
+        render_banks(view, net["银行"], summary_only)
+    if "Cloudflare" in net:
+        render_cloudflare(view, net["Cloudflare"])
+    render_network(view, net)
+    render_connections(view, net)
+    exceptions = [(row["项目"], status_text(row), row.get("原因")) for row in selected if row["status"] != "ok"]
+    if exceptions:
+        view.section("未完成项目")
+        view.table(("项目", "结果", "原因"), exceptions)
+    if show_details:
+        view.section("详细观测")
+        render_tree(report)
 
 
 def bounded_int(minimum, maximum):
@@ -3060,7 +3281,9 @@ def parser():
     picker.add_argument("--tests", metavar="项目列表", help="逗号分隔编号、范围或参数名，例如 6,10,18-20 或 all,-4")
     picker.add_argument("--list-tests", action="store_true", help="列出编号和参数名，不执行检测")
     cli.add_argument("--demo", action="store_true", help="输出明确标注的模拟报告，不执行实际检测")
-    cli.add_argument("--summary", action="store_true", help="只输出文本总览；JSON 始终包含完整明细")
+    detail = cli.add_mutually_exclusive_group()
+    detail.add_argument("--summary", action="store_true", help="只输出分区表格和主要结论")
+    detail.add_argument("--details", action="store_true", help="在分区报告后追加完整观测明细")
     cli.add_argument("--read-only", action="store_true", help="跳过所有主动性能负载和浏览器，保留轻量巡检")
     cli.add_argument("--json", action="store_true", help="报告以 JSON 输出到 stdout")
     cli.add_argument("--disk-dir", type=Path, default=Path.cwd(), help="匿名磁盘基准的挂载目录，默认当前目录")
@@ -3508,6 +3731,23 @@ def smoke_menu(check):
         render(report, as_json=False, summary_only=True)
     check("项目汇总" in capture.getvalue(), True)
     check("详细观测" in capture.getvalue(), False)
+    check("未核实 · Spamhaus ZEN" in capture.getvalue(), False)
+    with redirect_stdout(io.StringIO()) as capture:
+        render(report, as_json=False)
+    formatted = capture.getvalue()
+    for snippet in ("系统与硬件", "2.00 GiB", "未核实 · Spamhaus ZEN", "银行公开入口",
+                    "Wells Fargo", "拒绝访问", "HTTP/3", "未完成项目"):
+        check(snippet in formatted, True)
+    check("详细观测" in formatted or "\x1b" in formatted, False)
+    check(max(map(text_width, formatted.splitlines())) <= 80, True)
+    with redirect_stdout(io.StringIO()) as capture:
+        view = TextReport()
+        view.width = 40
+        render_banks(view, report["网络"]["银行"], summary_only=True)
+    check(max(map(text_width, capture.getvalue().splitlines())) <= 40, True)
+    with redirect_stdout(io.StringIO()) as capture:
+        render(report, as_json=False, show_details=True)
+    check("详细观测" in capture.getvalue() and "HTML登录控件" in capture.getvalue(), True)
     with redirect_stdout(io.StringIO()) as capture:
         render(report, as_json=True)
     check(json.loads(capture.getvalue())["运行保护"]["说明"].startswith("演示不联网"), True)
@@ -3586,12 +3826,13 @@ def smoke_test(live=False, live_request=https_request):
     check(banks[0]["公开官网"]["匿名访问风险"]["level"], "low")
     check("HTTP 403" in banks[0]["匿名访问风险"]["官网与登录入口对照"], True)
     check(banks[0]["账户与交易风控"], "未知")
-    bank_smoke_report = {"网络模式": "样本", "网络": {"银行": {"站点": banks}}}
+    bank_sample = {"站点": banks}
     with redirect_stdout(io.StringIO()) as rendered:
-        render(bank_smoke_report, as_json=False)
-    check("银行匿名访问风险  高 1 / 低 1" in rendered.getvalue(), True)
+        render_banks(TextReport(), bank_sample, summary_only=False)
+    check("匿名访问风险 高 1 / 中 0 / 低 1 / 未知 0" in rendered.getvalue(), True)
+    check(re.search(r"汇丰香港\s+200\s+403\s+高\s+拒绝访问", rendered.getvalue()) is not None, True)
     with redirect_stdout(io.StringIO()) as rendered:
-        render(bank_smoke_report, as_json=True)
+        render({"网络": {"银行": bank_sample}}, as_json=True)
     check(json.loads(rendered.getvalue())["网络"]["银行"]["站点"][0]["匿名访问风险"]["level"], "high")
     check(public_ip("127.0.0.1"), False)
     check(public_ip("::ffff:192.168.0.1"), False)
@@ -3653,7 +3894,7 @@ def main():
         cli.error("--disk-dir 必须指向现有目录")
     if not args.json and not args.demo:
         print("正在采集 VPS 诊断数据，报告完成后一次输出。", file=sys.stderr, flush=True)
-    render(make_report(args), args.json, summary_only=args.summary)
+    render(make_report(args), args.json, summary_only=args.summary, show_details=args.details)
     return 0
 
 
