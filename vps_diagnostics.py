@@ -1,0 +1,3668 @@
+#!/usr/bin/env python3
+"""VPS 一键诊断。服务端为 Linux，客户端支持 Windows/macOS/Linux。报告输出到 stdout。
+
+常见用法
+  python3 -B vps_diagnostics.py
+  python3 -B vps_diagnostics.py --read-only
+  python3 -B vps_diagnostics.py --menu
+  python3 -B vps_diagnostics.py --tests ip,dns,banks,cf-edge
+  python3 -B vps_diagnostics.py --demo --summary
+  python3 -B vps_diagnostics.py --offline
+  python3 -B vps_diagnostics.py --ip-only --json
+  python3 -B vps_diagnostics.py --json --bank-region hk --route 家宽=你的公网IP
+  python3 -B vps_diagnostics.py --iperf-host 你有权限的测速服务器 --net-samples 3
+  python3 -B vps_diagnostics.py --client-only --inbound-host 你的VPS --inbound-tcp-port 443
+  python3 -B vps_diagnostics.py --client-only --client-proxy-port 本机HTTP代理端口 --iperf-host 你的VPS
+  python3 -B vps_diagnostics.py --cloudflare-site https://你的域名 --cloudflare-tunnel-port 20241
+
+可选系统工具按现状使用，不会安装。磁盘只使用 Linux O_TMPFILE，
+匿名 inode 在最后一个描述符关闭后由内核回收。报告的重定向由调用者负责。
+IP 质量默认使用公开来源，SPUR_TOKEN / IPLOCATE_API_KEY 已配置时会补充授权数据。
+Python 3.8+。浏览器、iperf3 和 curl 协议扩展使用现有依赖，不安装工具。
+首次巡检可用 --read-only，保留轻量网络诊断并跳过主动负载和浏览器。
+"""
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import errno
+import gzip
+import hashlib
+import http.client
+from html.parser import HTMLParser
+import io
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import queue
+import random
+import re
+import shutil
+import signal
+import socket
+import ssl
+import statistics
+import struct
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, urljoin, urlencode, urlsplit
+import zlib
+
+
+VERSION = "1.5.0"
+MIB = 1024 ** 2
+NET_TIMEOUT = 8
+PAGE_LIMIT = 64 * 1024
+CLOUDFLARE_TRACE = "https://www.cloudflare.com/cdn-cgi/trace"
+CLOUDFLARE_SPEED_HOST = "speed.cloudflare.com"
+FAMILIES = {"auto": socket.AF_UNSPEC, "4": socket.AF_INET, "6": socket.AF_INET6}
+EGRESS_FAMILIES = (("IPv4", socket.AF_INET, "1.1.1.1"),
+                   ("IPv6", socket.AF_INET6, "2606:4700:4700::1111"))
+REDIRECTS = {301, 302, 303, 307, 308}
+HOSTNAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I)
+
+# 银行自己的公开链接。跨域只允许本表中同一家银行的入口主机。
+# Chase 和 Wells Fargo 官网的 Sign in / Sign On 链接；BofA 的安全站点。
+# HSBC HK /ways-to-bank/internet/、中国银行 /ebanking/、工行安全专区。
+BANKS = (
+    ("us", "Chase", "https://www.chase.com/", "https://secure.chase.com/"),
+    ("us", "Bank of America", "https://www.bankofamerica.com/", "https://secure.bankofamerica.com/"),
+    ("us", "Wells Fargo", "https://www.wellsfargo.com/",
+     "https://connect.secure.wellsfargo.com/auth/login/present?LOB=CONS&origin=cob"),
+    ("hk", "汇丰香港", "https://www.hsbc.com.hk/",
+     "https://www.hsbc.com.hk/auth/?returnUrl=https://www.hsbc.com.hk/bin/epep/postback.html?url=/online/dashboard"),
+    ("cn", "中国银行", "https://www.boc.cn/", "https://ebsnew.boc.cn/boc15/login.html"),
+    ("cn", "中国工商银行", "https://www.icbc.com.cn/",
+     "https://mybank.icbc.com.cn/icbc/newperbank/perbank3/frame/frame_index.jsp"),
+)
+PUBLIC_SITES = (
+    ("Cloudflare", "https://www.cloudflare.com/cdn-cgi/trace"),
+    ("YouTube", "https://www.youtube.com/"),
+    ("Netflix", "https://www.netflix.com/"),
+    ("ChatGPT", "https://chatgpt.com/"),
+    ("Claude", "https://claude.ai/"),
+    ("Gemini", "https://gemini.google.com/"),
+)
+# 广东三网的样本目的地。经过的运营商与去向以该时刻的实际路径为准。
+CHINA_ROUTES = (("广东电信", "202.96.128.86"), ("广东联通", "210.21.196.6"),
+                ("广东移动", "211.136.192.6"))
+BANK_SCOPE = ("风险等级描述本次匿名 HTTP/1.1 请求遇到的访问障碍。"
+              "账户登录、MFA、设备风控、交易和 App 状态均未知。")
+BANK_RISK_LABELS = {"high": "高", "moderate": "中", "low": "低", "unknown": "未知"}
+CHALLENGE_HEADER = "响应头明确标明 challenge"
+CHALLENGE_TITLE = "页面标题或主标题提示验证"
+DENIAL_TITLE = "页面标题或主标题提示拒绝"
+MAINTENANCE_TITLE = "页面标题或主标题提示维护或暂不可用"
+CHALLENGE_HEADING = re.compile(
+    r"^(?:just a moment|attention required!?\s*(?:\|\s*cloudflare)?|"
+    r"verify (?:that )?you are human|checking your browser|请验证您是人类)[.！!…\s]*$", re.I
+)
+DENIAL_HEADING = re.compile(r"^(?:access denied|request blocked|request rejected|forbidden|"
+                            r"you don't have permission to access|拒绝访问|访问被拒绝)(?:$|[\s.!。])", re.I)
+MAINTENANCE_HEADING = re.compile(
+    r"^(?:service unavailable|temporarily unavailable|(?:under|scheduled) maintenance|"
+    r"系统维护(?:中)?|服务暂不可用|系统暫停服務|系统繁忙|系統維護(?:中)?)[.。!！\s]*$", re.I
+)
+QR_LOGIN_ACTION = re.compile(
+    r"(?:扫码登录|掃碼登入|掃碼登錄|二维码登录|二維碼登入|(?:scan(?: a| the)? )?qr code (?:to|for) (?:log on|sign in|log in)|"
+    r"(?:log on|sign in|log in) (?:with|by scanning)(?: a| the)? qr code)", re.I
+)
+HTML_VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+STATUS_ZH = {
+    "ok": "完成", "partial": "部分完成", "skipped": "跳过", "unavailable": "不可用",
+    "http_ok": "匿名请求返回 2xx", "challenge": "页面挑战", "denied": "页面拒绝",
+    "authentication_required": "HTTP 要求认证", "rate_limited": "请求被限速",
+    "legal_restriction": "服务返回法律限制状态", "missing_or_retired": "端点不存在或已退役",
+    "server_error": "服务端错误", "maintenance": "页面提示维护或暂不可用", "http_other": "其他 HTTP 响应",
+    "redirect_unverified": "跳转到未配置的目的地", "redirect_incomplete": "跳转链未完成",
+    "dns_error": "DNS 失败", "tcp_error": "TCP 连接失败", "tls_error": "TLS 握手或证书失败",
+    "http_error": "HTTP 未返回可读响应", "body_error": "已收到 HTTP 响应头，正文读取失败",
+    "proxy_error": "本机 HTTP 代理连接失败",
+    "not_selected": "未选",
+    "listed": "命中", "not_listed": "在该来源未命中", "stale": "来源数据过期",
+    "unsupported": "该来源不覆盖此地址族", "inconsistent": "观察到多个出口地址",
+}
+
+# The menu numbers and command-line names share this stable ordering.
+PROJECTS = (
+    ("system", "系统概况"), ("cpu", "CPU 基准"), ("memory", "内存基准"), ("disk", "磁盘基准"),
+    ("pressure", "资源争抢与压力"), ("ip", "公网出口与 IP 信誉"), ("dns", "系统 DNS 与 DoH 对照"),
+    ("routes", "三网回程与延迟"), ("websites", "公开网站可达性"), ("banks", "银行匿名入口"),
+    ("bank-browser", "银行浏览器渲染"), ("https-speed", "HTTPS 吞吐和负载延迟"),
+    ("iperf-tcp", "iperf3 持续 TCP"), ("iperf-udp", "iperf3 UDP 丢包与抖动"),
+    ("inbound", "入站与监听"), ("mtu", "路径 MTU"), ("smtp", "SMTP 出站"),
+    ("cf-edge", "Cloudflare 边缘与 WARP"), ("cf-dns", "Cloudflare DNS 协议"),
+    ("cf-http", "Cloudflare HTTP/2 与 HTTP/3"), ("cf-site", "自有 Cloudflare 站点"),
+    ("cf-tunnel", "Cloudflare Tunnel"), ("client-proxy", "客户端代理端到端"),
+)
+PROJECT_NAMES = dict(PROJECTS)
+CF_PROJECTS = {key for key in PROJECT_NAMES if key.startswith("cf-")}
+LOCAL_PROJECTS = {"system", "cpu", "memory", "disk", "pressure"}
+CLIENT_PROJECTS = CF_PROJECTS | {"inbound", "mtu", "iperf-tcp", "iperf-udp", "https-speed", "client-proxy"}
+
+
+@dataclass(frozen=True)
+class ReputationFeed:
+    name: str
+    url: str
+    layout: str
+    limit_mib: int
+    version: int = 0
+    max_age_hours: int = 0
+    fallback_url: str = ""
+
+
+def reputation_feeds(versions, include_drop):
+    github = "https://raw.githubusercontent.com/"
+    x4b = github + "X4BNet/lists_vpn/main/output/"
+    spamhaus = "https://www.spamhaus.org/drop/"
+    feeds = [
+        ReputationFeed("Blocklist.de 近期滥用", "https://lists.blocklist.de/lists/all.txt", "address", 2,
+                       max_age_hours=24, fallback_url="https://www.blocklist.de/downloads/export-ips_all.txt"),
+        ReputationFeed("Apple iCloud Private Relay", "https://mask-api.icloud.com/egress-ip-ranges.csv", "apple", 24),
+        ReputationFeed("AWS 官方网段", "https://ip-ranges.amazonaws.com/ip-ranges.json", "aws", 4),
+        ReputationFeed("Google Cloud 官方网段", "https://www.gstatic.com/ipranges/cloud.json", "gcp", 2),
+    ]
+    if 4 in versions:
+        feeds += [
+            ReputationFeed("Tor Project 出口", "https://check.torproject.org/torbulkexitlist", "address", 1, 4),
+            ReputationFeed("IPsum 公共滥用名单汇总", github + "stamparm/ipsum/master/ipsum.txt", "ipsum", 8, 4, 72),
+        ]
+    for version in sorted(versions):
+        feeds += [
+            ReputationFeed(f"X4BNet VPN IPv{version}", x4b + f"vpn/ipv{version}.txt", "prefix", 4, version),
+            ReputationFeed(f"X4BNet 托管/VPN IPv{version}", x4b + f"datacenter/ipv{version}.txt", "prefix", 8, version),
+        ]
+        if include_drop:
+            feeds.append(ReputationFeed(f"Spamhaus DROP IPv{version}", spamhaus + f"drop_v{version}.json",
+                                        "drop", 2, version, 48))
+    if include_drop:
+        feeds.append(ReputationFeed("Spamhaus ASN-DROP", spamhaus + "asndrop.json", "asn", 2, max_age_hours=48))
+    return feeds
+
+
+def clean(value, limit=180):
+    """外部文本只作为普通可打印文本进入终端。"""
+    return " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())[:limit]
+
+
+def result(status, **details):
+    return {"status": status, **details}
+
+
+def skipped(reason):
+    return result("skipped", 原因=reason)
+
+
+def combined_status(rows):
+    present = [row.get("status", "ok") for row in rows if isinstance(row, dict)]
+    if not present or all(status in ("skipped", "not_selected") for status in present):
+        return "skipped"
+    if all(status == "ok" for status in present):
+        return "ok"
+    return "partial" if any(status in ("ok", "partial") for status in present) else "unavailable"
+
+
+def read_text(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def run_tool(argv, timeout):
+    # 不经 shell。清除会影响解析或要求 TLS 写调试日志的环境选项。
+    env = os.environ.copy()
+    env.pop("SSLKEYLOGFILE", None)
+    env.pop("MTR_OPTIONS", None)
+    env.update(LC_ALL="C", LANG="C")
+    try:
+        proc = subprocess.run(argv, timeout=timeout, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", env=env)
+    except FileNotFoundError:
+        return skipped(f"未找到 {argv[0]}")
+    except subprocess.TimeoutExpired:
+        return result("unavailable", 原因=f"{argv[0]} 超过 {timeout} 秒")
+    except OSError as exc:
+        return result("unavailable", 原因=clean(exc))
+    output = [clean(line, 320) for line in proc.stdout.splitlines() if line.strip()][:80]
+    details = {"exit_code": proc.returncode, "输出": output}
+    if proc.stderr.strip():
+        details["提示"] = clean(proc.stderr, 320)
+    return result("ok" if proc.returncode == 0 else "unavailable", **details)
+
+
+def run_json_tool(argv, timeout, input_text=None, expose_error=True):
+    env = os.environ.copy()
+    for key in ("SSLKEYLOGFILE", "SPUR_TOKEN", "IPLOCATE_API_KEY"):
+        env.pop(key, None)
+    env.update(LC_ALL="C", PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    try:
+        run = subprocess.run(argv, input=input_text, capture_output=True, timeout=timeout, text=True,
+                             encoding="utf-8", errors="replace", env=env)
+    except FileNotFoundError:
+        return skipped(f"未找到 {Path(argv[0]).name}"), None
+    except subprocess.TimeoutExpired:
+        return result("unavailable", 原因="子进程超过时限"), None
+    except OSError as exc:
+        return result("unavailable", 错误类型=type(exc).__name__), None
+    try:
+        data = json.loads(run.stdout) if len(run.stdout) < MIB else None
+    except (ValueError, RecursionError):
+        data = None
+    if run.returncode != 0 or not isinstance(data, dict) or data.get("error"):
+        info = as_dict(data)
+        hint = clean(info.get("error") or run.stderr or "子进程未返回有效的 JSON", 250) if expose_error else None
+        return result("unavailable", 子进程退出码=run.returncode, 原因=hint), None
+    return result("ok"), data
+
+
+def proc_kv(text, separator=":"):
+    return {key.strip(): value.strip() for line in text.splitlines() if separator in line
+            for key, value in [line.split(separator, 1)]}
+
+
+def disk_capacity(path):
+    stats = os.statvfs(path)
+    return {"总量_GiB": round(stats.f_blocks * stats.f_frsize / 1024 ** 3, 2),
+            "当前用户可用_GiB": round(stats.f_bavail * stats.f_frsize / 1024 ** 3, 2),
+            "可用字节": stats.f_bavail * stats.f_frsize}
+
+
+def cgroup_limits():
+    root = Path("/sys/fs/cgroup")
+    groups = {}
+    for line in read_text("/proc/self/cgroup").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3 or not parts[2].startswith("/") or ".." in Path(parts[2]).parts:
+            continue
+        for controller in parts[1].split(","):
+            groups[controller] = parts[2].lstrip("/")
+
+    def paths(base, relative):
+        if base is None:
+            return []
+        leaf = base / relative
+        current = leaf if leaf.is_dir() else base
+        return [path for path in (current, *current.parents) if path == base or base in path.parents]
+
+    def version1_base(*names):
+        return next((root / name for name in names if (root / name).is_dir()), None)
+
+    v2 = paths(root, groups[""]) if "" in groups else []
+    mem_v1 = paths(version1_base("memory"), groups["memory"]) if "memory" in groups else []
+    cpu_v1 = paths(version1_base("cpu", "cpu,cpuacct", "cpuacct,cpu"), groups["cpu"]) if "cpu" in groups else []
+    if not (v2 or mem_v1 or cpu_v1):
+        return {"版本": "未知", "说明": "没有可读取的 cgroup 控制器"}
+    quotas, limits, remaining = [], [], []
+
+    def add_limit(maximum, current):
+        if maximum.isdigit() and 0 < int(maximum) < 2 ** 60:
+            limit = int(maximum)
+            limits.append(limit)
+            if current.isdigit():
+                remaining.append(max(0, limit - int(current)))
+
+    for path in v2:
+        quota = read_text(path / "cpu.max").split()
+        if len(quota) == 2 and all(part.isdigit() for part in quota) and int(quota[1]):
+            quotas.append(int(quota[0]) / int(quota[1]))
+        add_limit(read_text(path / "memory.max"), read_text(path / "memory.current"))
+    for path in cpu_v1:
+        quota, period = read_text(path / "cpu.cfs_quota_us"), read_text(path / "cpu.cfs_period_us")
+        if quota.isdigit() and period.isdigit() and int(period):
+            quotas.append(int(quota) / int(period))
+    for path in mem_v1:
+        add_limit(read_text(path / "memory.limit_in_bytes"), read_text(path / "memory.usage_in_bytes"))
+    return {"版本": "混合" if v2 and (mem_v1 or cpu_v1) else 2 if v2 else 1,
+            "CPU配额_核": min(quotas, default=None),
+            "内存上限_MiB": round(min(limits) / MIB, 2) if limits else None,
+            "内存余量_MiB": round(min(remaining) / MIB, 2) if remaining else None}
+
+
+def available_memory_mib(cgroups):
+    mem_info = proc_kv(read_text("/proc/meminfo"))
+    room = [cgroups[key] for key in ("内存上限_MiB", "内存余量_MiB") if cgroups.get(key) is not None]
+    available = re.fullmatch(r"(\d+) kB", mem_info.get("MemAvailable", ""))
+    if available:
+        room.append(int(available.group(1)) / 1024)
+    return min(room, default=None)
+
+
+def cpu_counts():
+    visible = os.cpu_count() or 1
+    try:
+        affinity = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else visible
+    except OSError:
+        affinity = visible
+    return visible, affinity
+
+
+def inventory(disk_dir, cgroups=None):
+    os_info = proc_kv(read_text("/etc/os-release"), "=")
+    cpu_info = proc_kv(read_text("/proc/cpuinfo").split("\n\n", 1)[0])
+    mem_info = proc_kv(read_text("/proc/meminfo"))
+    visible, affinity = cpu_counts()
+    load = read_text("/proc/loadavg").split()
+    uptime = read_text("/proc/uptime").split()
+    cpu_counters = read_text("/proc/stat").split("\n", 1)[0].split()
+    ticks = [int(value) for value in cpu_counters[1:9] if value.isdigit()]
+    kernel = {"拥塞控制": "tcp_congestion_control", "可用拥塞控制": "tcp_available_congestion_control",
+              "TCP_Fast_Open": "tcp_fastopen"}
+    try:
+        capacity = disk_capacity(disk_dir)
+    except (AttributeError, OSError) as exc:
+        capacity = result("unavailable", 原因=clean(exc))
+    return {
+        "系统": os_info.get("PRETTY_NAME", platform.system()).strip('"'),
+        "内核": platform.release(), "架构": platform.machine(), "Python": platform.python_version(),
+        "运行时长_小时": round(float(uptime[0]) / 3600, 2) if uptime else None,
+        "负载_1_5_15分钟": load[:3], "虚拟化": run_tool(["systemd-detect-virt"], 2),
+        "CPU": cpu_info.get("model name") or cpu_info.get("Hardware") or platform.processor(),
+        "系统报告的逻辑CPU数": visible, "进程可用的逻辑CPU数": affinity,
+        "开机至今CPU等待I_O百分比": round(ticks[4] * 100 / sum(ticks), 2) if len(ticks) == 8 and sum(ticks) else None,
+        "开机至今CPU被宿主机抢占百分比": round(ticks[7] * 100 / sum(ticks), 2) if len(ticks) == 8 and sum(ticks) else None,
+        "cgroup": cgroups if cgroups is not None else cgroup_limits(),
+        "内存": {key: mem_info.get(key) for key in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree")},
+        "磁盘目录": str(disk_dir), "容量": capacity,
+        "挂载": run_tool(["findmnt", "-n", "-o", "TARGET,FSTYPE,OPTIONS", "-T", str(disk_dir)], 2),
+        "块设备": run_tool(["lsblk", "-o", "NAME,TYPE,SIZE,ROTA,MODEL"], 2),
+        "TCP": {name: read_text("/proc/sys/net/ipv4/" + setting) for name, setting in kernel.items()},
+        "默认队列规则": read_text("/proc/sys/net/core/default_qdisc"),
+        "接口地址": run_tool(["ip", "-brief", "address"], 2),
+        "IPv4默认路由": run_tool(["ip", "-4", "route", "show", "default"], 2),
+        "IPv6默认路由": run_tool(["ip", "-6", "route", "show", "default"], 2),
+    }
+
+
+def mibps(size, seconds):
+    return round(size / MIB / max(seconds, 0.000001), 2)
+
+
+def mbps(size, seconds):
+    return round(size * 8 / 1_000_000 / max(seconds, 0.000001), 2)
+
+
+def cpu_benchmark(workers, seconds):
+    block = bytes(MIB)
+    start_time = 0.0
+    deadline = 0.0
+    ready = threading.Event()
+
+    def hash_work():
+        ready.wait()
+        count = 0
+        while time.monotonic() < deadline:
+            hashlib.sha256(block).digest()
+            count += 1
+        return count
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs = []
+        try:
+            for _ in range(workers):
+                jobs.append(pool.submit(hash_work))
+            start_time = time.monotonic()
+            deadline = start_time + seconds
+        finally:
+            # If thread creation fails, already-started workers wake and exit immediately.
+            ready.set()
+        count = sum(job.result() for job in jobs)
+    return mibps(count * len(block), time.monotonic() - start_time)
+
+
+def memory_benchmark(seconds, block_mib=16):
+    source = os.urandom(block_mib * MIB)
+    target = memoryview(bytearray(len(source)))
+    target[:] = source
+    count = 0
+    start = time.monotonic()
+    while time.monotonic() < start + seconds:
+        target[:] = source
+        count += 1
+    return mibps(count * len(source), time.monotonic() - start)
+
+
+def local_benchmarks(system, seconds, available=None, cpu=True, memory=True):
+    if seconds == 0:
+        return skipped("基准时长设置为 0")
+    quota = system["cgroup"].get("CPU配额_核")
+    cap = 2 if available is not None and available < 256 else 4
+    workers = max(1, min(cap, system["进程可用的逻辑CPU数"], math.ceil(quota) if quota else cap))
+    block_mib = 4 if available is not None and available < 256 else 8
+    details, outcomes = {}, {}
+    if cpu:
+        try:
+            details.update(CPU单线程_SHA256_MiB_s=cpu_benchmark(1, seconds), CPU线程数=workers)
+            if workers > 1:
+                details["CPU并行_SHA256_MiB_s"] = cpu_benchmark(workers, seconds)
+            outcomes["cpu"] = result("ok")
+        except (OSError, RuntimeError, MemoryError) as exc:
+            status = "partial" if "CPU单线程_SHA256_MiB_s" in details else "unavailable"
+            outcomes["cpu"] = result(status, 原因="CPU 基准资源不足", 错误类型=type(exc).__name__)
+    if memory:
+        try:
+            details.update(内存复制_MiB_s=memory_benchmark(seconds, block_mib), 内存缓冲区_MiB=block_mib)
+            outcomes["memory"] = result("ok")
+        except (OSError, RuntimeError, MemoryError) as exc:
+            outcomes["memory"] = result("unavailable", 原因="内存基准资源不足", 错误类型=type(exc).__name__)
+    return result(combined_status(outcomes.values()), **details, 分项=outcomes, 每轮目标秒数=seconds,
+                  说明="SHA-256 受指令加速影响。内存结果包含缓存影响。")
+
+
+def discard_file_cache(descriptor, size):
+    if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+        return False
+    try:
+        os.posix_fadvise(descriptor, 0, size, os.POSIX_FADV_DONTNEED)
+        return True
+    except OSError:
+        return False
+
+
+def random_disk_io(descriptor, size):
+    block_size = 4096
+    slots = random.Random(0).sample(range(size // block_size), 256)
+    data = memoryview(os.urandom(len(slots) * block_size))
+    advised = discard_file_cache(descriptor, size)
+    start = time.monotonic()
+    for slot in slots:
+        if len(os.pread(descriptor, block_size, slot * block_size)) != block_size:
+            raise OSError("随机读取提前结束")
+    read_seconds = time.monotonic() - start
+    start = time.monotonic()
+    for index, slot in enumerate(slots):
+        block = data[index * block_size:(index + 1) * block_size]
+        if os.pwrite(descriptor, block, slot * block_size) != block_size:
+            raise OSError("随机写入未完成")
+    os.fsync(descriptor)
+    write_seconds = time.monotonic() - start
+    return {"每方向操作数": len(slots), "读取_IOPS": round(len(slots) / max(read_seconds, 0.000001)),
+            "写入含末尾同步_IOPS": round(len(slots) / max(write_seconds, 0.000001)),
+            "读取前已请求丢弃本文件页缓存": advised}
+
+
+def distribution(values):
+    if not values:
+        return {"样本数": 0}
+    ordered = sorted(values)
+    metrics = {"样本数": len(ordered), "最小": round(ordered[0], 2), "中位": round(statistics.median(ordered), 2),
+               "最大": round(ordered[-1], 2)}
+    if len(ordered) >= 20:
+        metrics["P05"] = round(ordered[math.ceil(len(ordered) * 0.05) - 1], 2)
+        metrics["P95"] = round(ordered[math.ceil(len(ordered) * 0.95) - 1], 2)
+    return metrics
+
+
+def synchronous_write_latency(descriptor, size):
+    block = os.urandom(4096)
+    slots = random.Random(9).sample(range(size // len(block)), 24)
+    times = []
+    for slot in slots:
+        start = time.monotonic()
+        if os.pwrite(descriptor, block, slot * len(block)) != len(block):
+            raise OSError("4 KiB 同步写入未完成")
+        os.fsync(descriptor)
+        times.append((time.monotonic() - start) * 1000)
+    return distribution(times)
+
+
+def mount_filesystem(directory, mountinfo=None):
+    location = Path(directory).resolve()
+    best = (-1, "")
+    if mountinfo is None:
+        mountinfo = read_text("/proc/self/mountinfo")
+    for line in mountinfo.splitlines():
+        mount, separator, fs = line.partition(" - ")
+        fields, fs_fields = mount.split(), fs.split()
+        if not separator or len(fields) < 5 or not fs_fields:
+            continue
+        target = Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[4]))
+        if (location == target or target in location.parents) and len(target.parts) >= best[0]:
+            best = (len(target.parts), fs_fields[0])
+    return best[1]
+
+
+def disk_benchmark(directory, size_mib):
+    if size_mib == 0:
+        return skipped("磁盘数据量设置为 0")
+    if not hasattr(os, "O_TMPFILE"):
+        return skipped("当前平台缺少 Linux O_TMPFILE")
+    size = size_mib * MIB
+    try:
+        filesystem = mount_filesystem(directory)
+        local_filesystems = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "tmpfs", "overlay", "zfs"}
+        if filesystem not in local_filesystems:
+            return result("skipped", 文件系统=filesystem or None, 原因="未确认是适合主动写入的本地文件系统")
+        capacity = disk_capacity(directory)
+        reserve = 32 * MIB if filesystem == "tmpfs" else max(128 * MIB, min(512 * MIB, int(capacity["总量_GiB"] * 1024 ** 3 * 0.05)))
+        if capacity["可用字节"] < size + reserve:
+            return result("skipped", 文件系统=filesystem, 保留空间_MiB=round(reserve / MIB), 原因="剩余空间不足以保留安全余量")
+        descriptor = os.open(directory, os.O_RDWR | os.O_TMPFILE | os.O_EXCL, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS, errno.EISDIR):
+            return skipped("该文件系统不支持匿名临时文件，可用 --disk-dir 指定其他挂载点")
+        return result("unavailable", 原因=clean(exc))
+
+    try:
+        buffer_mib = min(size_mib, 8)
+        data = memoryview(os.urandom(buffer_mib * MIB))
+        with os.fdopen(descriptor, "r+b", buffering=0, closefd=False) as file:
+            start = time.monotonic()
+            for index in range(size_mib):
+                offset = (index % buffer_mib) * MIB
+                remaining = data[offset:offset + MIB]
+                while remaining:
+                    written = file.write(remaining)
+                    if not written:
+                        raise OSError("磁盘写入未推进")
+                    remaining = remaining[written:]
+            os.fsync(descriptor)
+            write_seconds = time.monotonic() - start
+            advise = discard_file_cache(descriptor, size)
+            file.seek(0)
+            buffer = bytearray(MIB)
+            received = 0
+            start = time.monotonic()
+            while received < size:
+                length = file.readinto(buffer)
+                if not length:
+                    raise OSError("磁盘读取提前结束")
+                received += length
+            read_seconds = time.monotonic() - start
+            return result("ok", 数据_MiB=size_mib, 文件系统=filesystem, 顺序写入含同步_MiB_s=mibps(size, write_seconds),
+                          顺序读取_MiB_s=mibps(received, read_seconds),
+                          已请求丢弃本测试文件的页缓存=advise,
+                          随机4KiB_单队列=random_disk_io(descriptor, size),
+                          单次4KiB写入加fsync延迟_ms=synchronous_write_latency(descriptor, size),
+                          说明="缓冲 I/O。缓存、预读、底层去重和宿主机都会影响结果。")
+    except (OSError, MemoryError) as exc:
+        return result("unavailable", 原因=clean(exc))
+    finally:
+        os.close(descriptor)
+
+
+def monotonic_ms(start):
+    return round((time.monotonic() - start) * 1000, 1)
+
+
+def resolve(host, port, family, timeout):
+    # 系统 DNS 可能长于 HTTP 预算。超时后 daemon 线程不会阻塞进程退出。
+    completed = queue.Queue(maxsize=1)
+
+    def lookup():
+        try:
+            completed.put(socket.getaddrinfo(host, port, family, socket.SOCK_STREAM))
+        except (OSError, UnicodeError) as exc:
+            completed.put(exc)
+
+    threading.Thread(target=lookup, daemon=True).start()
+    try:
+        records = completed.get(timeout=max(timeout, 0))
+    except queue.Empty as exc:
+        raise TimeoutError("系统 DNS 超时") from exc
+    if isinstance(records, Exception):
+        raise records
+    return list(dict.fromkeys(records))
+
+
+def public_ip(value):
+    address = ipaddress.ip_address(value)
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return address.is_global and not address.is_multicast and not address.is_reserved
+
+
+def connect(records, deadline):
+    last = None
+    for index, (family, kind, proto, _, destination) in enumerate(records):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        attempt = min(remaining, 2.0) if index + 1 < len(records) else remaining
+        sock = None
+        try:
+            sock = socket.socket(family, kind, proto)
+            sock.settimeout(attempt)
+            sock.connect(destination)
+            return sock, destination[0]
+        except OSError as exc:
+            last = exc
+            if sock is not None:
+                sock.close()
+    raise last or TimeoutError("没有可用连接或 TCP 超时")
+
+
+def https_url(value):
+    if len(value) > 2048 or any(c.isspace() or ord(c) < 32 for c in value) or "\\" in value:
+        raise ValueError("URL 包含不支持的字符或过长")
+    parsed = urlsplit(value)
+    host = parsed.hostname or ""
+    if (parsed.scheme != "https" or parsed.username is not None or parsed.password is not None
+            or parsed.port not in (None, 443) or not valid_domain(host)):
+        raise ValueError("需要不带凭证的公开 HTTPS 域名 URL，端口为 443")
+    return parsed
+
+
+def valid_domain(host):
+    labels = host.split(".")
+    return (len(labels) >= 2 and len(host) <= 253 and not labels[-1].isdigit()
+            and all(HOSTNAME.fullmatch(label) for label in labels))
+
+
+def tls_context(alpn=("http/1.1",)):
+    # 手工加载系统信任，避免 create_default_context 读取 SSLKEYLOGFILE。
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_default_certs()
+    if alpn:
+        context.set_alpn_protocols(list(alpn))
+    return context
+
+
+def interrupt_socket(sock):
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def read_sample(response, limit):
+    parts = []
+    size = 0
+    while size < limit:
+        part = response.read1(min(64 * 1024, limit - size))
+        if not part:
+            break
+        parts.append(part)
+        size += len(part)
+    return b"".join(parts)
+
+
+def https_request(url, family, timeout=NET_TIMEOUT, limit=PAGE_LIMIT, headers=None,
+                  payload=None, transfer=False, raw_response=False, proxy_port=None):
+    """一次直接 HTTPS 请求。调用者决定如何处理重定向。"""
+    parsed = https_url(url)
+    host = parsed.hostname
+    target = parsed.path or "/"
+    if parsed.query:
+        target += "?" + parsed.query
+    start = time.monotonic()
+    deadline = start + timeout
+    detail = {"主机": host}
+    stage = "dns_error"
+    raw = secure = conn = response = timer = None
+    metadata = {}
+    try:
+        if proxy_port is None:
+            resolved = resolve(host, 443, family, deadline - time.monotonic())
+            records = [record for record in resolved if public_ip(record[4][0])]
+            detail.update(DNS_ms=monotonic_ms(start), DNS地址=list(dict.fromkeys(r[4][0] for r in records)))
+            if not records:
+                reason = "系统 DNS 只返回非公网解析结果" if resolved else "当前地址族无解析结果"
+                return result(stage, **detail, 原因=reason, 已过滤非公网地址数=len(resolved)), {}, b""
+            stage = "tcp_error"
+            phase = time.monotonic()
+            raw, peer = connect(records, deadline)
+            detail.update(TCP_ms=monotonic_ms(phase), 对端IP=peer)
+        else:
+            stage = "proxy_error"
+            with_proxy = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=min(4, timeout))
+            with_proxy.set_tunnel(host, 443)
+            try:
+                with_proxy.connect()
+                raw, with_proxy.sock = with_proxy.sock, None
+            finally:
+                with_proxy.close()
+            detail.update(本机代理端口=proxy_port, 代理_CONNECT_ms=monotonic_ms(start))
+        stage = "tls_error"
+        phase = time.monotonic()
+        raw.settimeout(max(0.001, deadline - phase))
+        secure = tls_context().wrap_socket(raw, server_hostname=host)
+        cert = secure.getpeercert()
+        expiry = cert.get("notAfter")
+        detail.update(TLS_ms=monotonic_ms(phase), TLS版本=secure.version(),
+                      证书到期_UTC=datetime.fromtimestamp(ssl.cert_time_to_seconds(expiry), timezone.utc).isoformat()
+                      if expiry else None)
+        stage = "http_error"
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTPS 时间预算已用完")
+        secure.settimeout(remaining)
+        timer = threading.Timer(remaining, interrupt_socket, args=(secure,))
+        timer.daemon = True
+        timer.start()
+        conn = http.client.HTTPConnection(host, 443)
+        conn.sock = secure
+        request_headers = {"User-Agent": f"VPS-Diagnostics/{VERSION}", "Accept": "*/*",
+                           "Accept-Encoding": "identity", "Connection": "close"}
+        request_headers.update(headers or {})
+        request_time = time.monotonic()
+        conn.request("POST" if payload is not None else "GET", target, body=payload, headers=request_headers)
+        response = conn.getresponse()
+        detail.update(HTTP=response.status, 请求到响应头_ms=monotonic_ms(request_time))
+        metadata = {name: response.getheader(name) for name in
+                    ("location", "content-type", "content-encoding", "content-length", "last-modified",
+                     "cf-mitigated", "retry-after", "cf-ray", "cf-cache-status", "server", "alt-svc", "age")}
+        if response.status in REDIRECTS:
+            return result("ok", **detail), metadata, b""
+        stage = "body_error"
+        if transfer and response.status == 200:
+            received = 0
+            while received < limit:
+                part = response.read1(min(64 * 1024, limit - received))
+                if not part:
+                    break
+                received += len(part)
+            detail.update(下载字节=received, 下载_Mbps=mbps(received, time.monotonic() - request_time))
+            return result("ok", **detail), metadata, b""
+        if payload is not None and 200 <= response.status < 300:
+            detail.update(上传字节=len(payload), 上传_Mbps=mbps(len(payload), time.monotonic() - request_time))
+            return result("ok", **detail), metadata, b""
+        encoding = (metadata["content-encoding"] or "identity").lower()
+        if raw_response or encoding == "identity":
+            body = read_sample(response, limit)
+        elif encoding == "gzip":
+            with gzip.GzipFile(fileobj=response) as decoded:
+                body = decoded.read(limit)
+        else:
+            body = b""
+        declared_length = metadata["content-length"] or ""
+        if (encoding == "identity" and response.status not in (204, 304) and not response.chunked
+                and len(body) < limit and re.fullmatch(r"[0-9]{1,18}", declared_length)
+                and len(body) < int(declared_length)):
+            raise http.client.IncompleteRead(body)
+        detail["采样字节"] = len(body)
+        return result("ok", **detail), metadata, body
+    except (OSError, ValueError, UnicodeError, EOFError, zlib.error, http.client.HTTPException) as exc:
+        # 不记录可能含请求路径、Cookie 或重定向参数的异常文本。
+        return result(stage, **detail, 错误类型=type(exc).__name__, 已耗时_ms=monotonic_ms(start)), metadata, b""
+    finally:
+        if timer:
+            timer.cancel()
+        for item in (response, conn, secure, raw):
+            if item is not None:
+                item.close()
+
+
+class PageSummary(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.capture = None
+        self.title = []
+        self.headings = []
+        self.inactive = []
+        self.login_controls = set()
+        self.qr_image = False
+        self.qr_button = None
+        self.qr_action = False
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        hidden = ("hidden" in fields or (fields.get("aria-hidden") or "").lower() == "true"
+                  or re.search(r"\b(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", fields.get("style") or "", re.I))
+        if self.inactive or hidden or tag in ("template", "noscript"):
+            if tag not in HTML_VOID_TAGS:
+                self.inactive.append(tag)
+            return
+        if tag in ("title", "h1"):
+            self.capture = tag
+            if tag == "h1":
+                self.headings.append([])
+        if tag in ("input", "button", "img"):
+            if "disabled" in fields:
+                return
+            if tag == "input":
+                control = (fields.get("type") or "text").lower()
+                autocomplete = (fields.get("autocomplete") or "").lower().split()
+                if control == "password" and "new-password" not in autocomplete:
+                    self.login_controls.add("密码输入控件")
+                if control in ("text", "email") and "username" in autocomplete and autocomplete[-1] == "webauthn":
+                    self.login_controls.add("通行密钥输入控件")
+            elif tag == "button":
+                self.qr_action = self.qr_action or bool(QR_LOGIN_ACTION.fullmatch(clean(fields.get("aria-label") or "")))
+                self.qr_button = ""
+            elif fields.get("src") and QR_LOGIN_ACTION.fullmatch(clean(fields.get("alt") or "")):
+                self.qr_image = True
+
+    def handle_endtag(self, tag):
+        if self.inactive:
+            if tag in self.inactive:
+                index = len(self.inactive) - 1 - self.inactive[::-1].index(tag)
+                del self.inactive[index:]
+            return
+        if tag == "button" and self.qr_button is not None:
+            self.qr_action = self.qr_action or bool(QR_LOGIN_ACTION.fullmatch(clean(self.qr_button)))
+            self.qr_button = None
+        if tag == self.capture:
+            self.capture = None
+
+    def handle_data(self, data):
+        if self.inactive:
+            return
+        if self.qr_button is not None and len(self.qr_button) < 160:
+            self.qr_button += data[:160 - len(self.qr_button)]
+        if self.capture == "title":
+            self.title.append(data)
+        elif self.capture == "h1":
+            self.headings[-1].append(data)
+
+
+def page_signals(metadata, body):
+    content_type = metadata.get("content-type") or ""
+    page = PageSummary()
+    html_sample = bool(body.strip()) and ("html" in content_type.lower()
+                                          or bool(re.match(rb"\s*(?:<!doctype html|<html)", body, re.I)))
+    if html_sample:
+        encoding = re.search(r"charset\s*=\s*[\"']?([\w-]+)", content_type, re.I)
+        if not encoding:
+            encoding = re.search(rb"charset\s*=\s*[\"']?([a-z0-9_-]+)", body[:4096], re.I)
+            codec = encoding.group(1).decode("ascii") if encoding else "utf-8"
+        else:
+            codec = encoding.group(1)
+        try:
+            decoded = body.decode(codec, errors="replace")
+        except (LookupError, UnicodeError):
+            decoded = body.decode("utf-8", errors="replace")
+        try:
+            page.feed(decoded)
+        except AssertionError:
+            pass  # 异常 HTML 声明不影响已收到的 HTTP 状态。
+    titles = [clean("".join(page.title)), *(clean("".join(h)) for h in page.headings)]
+    if (metadata.get("cf-mitigated") or "").strip().lower() == "challenge":
+        signal_name = CHALLENGE_HEADER
+    elif any(CHALLENGE_HEADING.search(title) for title in titles):
+        signal_name = CHALLENGE_TITLE
+    elif any(DENIAL_HEADING.search(title) for title in titles):
+        signal_name = DENIAL_TITLE
+    elif any(MAINTENANCE_HEADING.search(title) for title in titles):
+        signal_name = MAINTENANCE_TITLE
+    else:
+        signal_name = None
+    if page.qr_action and page.qr_image:
+        page.login_controls.add("扫码登录控件")
+    return signal_name, sorted(page.login_controls), html_sample, any(titles)
+
+
+def classify_http(code, signal_name):
+    if code == 429:
+        return "rate_limited"
+    if code == 451:
+        return "legal_restriction"
+    if code == 401:
+        return "authentication_required"
+    if signal_name in (CHALLENGE_HEADER, CHALLENGE_TITLE):
+        return "challenge"
+    if code == 403 or (200 <= code < 300 and signal_name == DENIAL_TITLE):
+        return "denied"
+    if 200 <= code < 300 and signal_name == MAINTENANCE_TITLE:
+        return "maintenance"
+    if code in (404, 410):
+        return "missing_or_retired"
+    if 500 <= code < 600:
+        return "server_error"
+    if 200 <= code < 300:
+        return "http_ok"
+    return "http_other"
+
+
+def retry_after_hint(value):
+    """Retain only structured seconds or an HTTP date, never arbitrary header text."""
+    value = (value or "").strip()
+    if not value:
+        return {}
+    if re.fullmatch(r"[0-9]{1,10}", value):
+        return {"服务建议等待_秒": int(value)}
+    if len(value) <= 80:
+        try:
+            stamp = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return {}
+        if stamp.tzinfo is not None:
+            return {"服务建议重试时间_UTC": stamp.astimezone(timezone.utc).isoformat()}
+    return {}
+
+
+def probe_page(url, family, allowed_hosts, request=https_request):
+    visited = set()
+    hops = []
+    deadline = time.monotonic() + NET_TIMEOUT * 2
+    for _ in range(4):
+        visited.add(url)
+        timeout = min(NET_TIMEOUT, deadline - time.monotonic())
+        if timeout <= 0:
+            return result("redirect_incomplete", 跳转链=hops, 原因="达到跳转总时限")
+        detail, metadata, body = request(url, family, timeout=timeout)
+        hops.append(detail)
+        code = detail.get("HTTP")
+        if detail["status"] != "ok":
+            if detail["status"] == "body_error" and code is not None:
+                signal_name = CHALLENGE_HEADER if (metadata.get("cf-mitigated") or "").strip().lower() == "challenge" else None
+                status = classify_http(code, signal_name)
+                if status in ("challenge", "denied", "rate_limited", "legal_restriction", "authentication_required",
+                              "missing_or_retired", "server_error"):
+                    return result(status, HTTP=code, 信号=signal_name, 正文状态="读取失败", 跳转链=hops,
+                                  **retry_after_hint(metadata.get("retry-after")))
+            return result(detail["status"], HTTP=code, 跳转链=hops)
+        if code not in REDIRECTS:
+            signal_name, controls, html_sample, heading = page_signals(metadata, body)
+            status = classify_http(code, signal_name)
+            hint = retry_after_hint(metadata.get("retry-after")) if code in (429, 503) else {}
+            return result(status, HTTP=code, 信号=signal_name, HTML可见密码字段="密码输入控件" in controls,
+                          HTML登录控件=controls, HTML有正文样本=html_sample, HTML有页面标题或主标题=heading,
+                          跳转链=hops, **hint)
+        location = metadata.get("location")
+        if not location:
+            return result("redirect_incomplete", HTTP=code, 跳转链=hops, 原因="响应未给出 Location")
+        try:
+            next_url = urljoin(url, location).split("#", 1)[0]
+            next_url_parts = https_url(next_url)
+        except ValueError:
+            return result("redirect_unverified", HTTP=code, 跳转链=hops, 原因="跳转地址不属于支持的 HTTPS URL")
+        detail["跳转目的主机"] = next_url_parts.hostname
+        if next_url_parts.hostname not in allowed_hosts:
+            return result("redirect_unverified", HTTP=code, 跳转链=hops)
+        if next_url in visited:
+            return result("redirect_incomplete", HTTP=code, 跳转链=hops, 原因="跳转循环")
+        url = next_url
+    return result("redirect_incomplete", HTTP=hops[-1]["HTTP"], 跳转链=hops, 原因="达到单入口请求上限")
+
+
+BANK_ENDPOINT_RISK = {
+    "denied": ("high", "页面拒绝匿名请求。单次响应无法确定是否针对出口 IP。"),
+    "legal_restriction": ("high", "服务返回 451 法律限制状态。"),
+    "challenge": ("moderate", "匿名请求遇到验证页，正常浏览器能否继续尚未验证。"),
+    "rate_limited": ("moderate", "服务返回 429 限速，当前请求受限。"),
+    "authentication_required": ("unknown", "HTTP 层要求认证，当前观测无法区分正常认证要求和访问限制。"),
+    "dns_error": ("unknown", "DNS 解析未通过，未取得银行 HTTP 响应。"),
+    "tcp_error": ("unknown", "TCP 连接未完成，未取得银行 HTTP 响应。"),
+    "tls_error": ("unknown", "TLS 握手或证书验证未通过，未取得银行 HTTP 响应。"),
+    "http_error": ("unknown", "未收到可读 HTTP 响应。"),
+    "body_error": ("unknown", "收到响应头，但页面正文读取失败。"),
+    "server_error": ("unknown", "服务端返回 5xx，当前可用性异常。"),
+    "maintenance": ("unknown", "页面显示维护或服务暂不可用。"),
+    "missing_or_retired": ("unknown", "配置的入口返回 404 或 410，入口可能已更改。"),
+    "redirect_unverified": ("unknown", "跳转目标未在本入口已验证范围内，最终页面未观测。"),
+    "redirect_incomplete": ("unknown", "跳转链未完成，最终页面未观测。"),
+}
+
+
+def bank_endpoint_risk(page, is_login):
+    status = page["status"]
+    if status == "http_ok":
+        if page.get("HTTP") in (200, 203) and page.get("HTML有正文样本"):
+            if is_login and page.get("HTML登录控件"):
+                controls = "、".join(page["HTML登录控件"])
+                return {"level": "low", "等级": "低", "依据": f"HTML 样本含{controls}，未观察到页面拦截。"}
+            if not is_login and page.get("HTML有页面标题或主标题"):
+                return {"level": "low", "等级": "低", "依据": "收到有标题的公开 HTML 页面，未观察到页面拦截。"}
+        reason = ("收到 2xx，但静态样本未确认登录控件，可能需要浏览器渲染。" if is_login
+                  else "收到 2xx，但样本不足以确认公开页面内容。")
+        return {"level": "unknown", "等级": "未知", "依据": reason}
+    level, reason = BANK_ENDPOINT_RISK.get(status, ("unknown", "收到其他 HTTP 响应，现有证据不足以分级。"))
+    return {"level": level, "等级": BANK_RISK_LABELS[level], "依据": reason}
+
+
+def bank_endpoint_evidence(page, is_login):
+    code = page.get("HTTP")
+    if page["status"] == "http_ok":
+        response = "已返回 HTML" if page["HTML有正文样本"] else "已返回 2xx，未取得可读 HTML"
+    elif code is None:
+        response = "未取得最终 HTTP 响应"
+    else:
+        response = bank_response_label(page)
+    evidence = {"请求结果": response}
+    if is_login:
+        controls = page.get("HTML登录控件", []) if page["status"] == "http_ok" else []
+        evidence["静态登录控件"] = "、".join(controls) if controls else "未确认"
+    return evidence
+
+
+def bank_http_risk(page, graded_risk):
+    if page["status"] == "http_ok" and page.get("HTTP") in (200, 203) and page["HTML有正文样本"]:
+        return {"level": "low", "等级": "低", "依据": "匿名请求收到 HTML，未观察到 HTTP 层拒绝或验证页。"}
+    return {**graded_risk}
+
+
+def bank_site_row(name, group, entry_name, entry, home=None):
+    is_login = entry_name == "匿名登录入口"
+    entry["匿名访问风险"] = bank_endpoint_risk(entry, is_login=is_login)
+    entry["观测证据"] = bank_endpoint_evidence(entry, is_login)
+    entry["HTTP 层访问风险"] = bank_http_risk(entry, entry["匿名访问风险"])
+    row = {"银行": name, "地区": group, entry_name: entry}
+    risk = {"评估入口": entry_name, **entry["匿名访问风险"]}
+    if home is not None:
+        home["匿名访问风险"] = bank_endpoint_risk(home, is_login=False)
+        home["观测证据"] = bank_endpoint_evidence(home, is_login=False)
+        home["HTTP 层访问风险"] = bank_http_risk(home, home["匿名访问风险"])
+        row["公开官网"] = home
+        if (home["status"] != entry["status"] or home.get("HTTP") != entry.get("HTTP")
+                or home["匿名访问风险"]["level"] != entry["匿名访问风险"]["level"]):
+            risk["官网与登录入口对照"] = (f"官网 {bank_response_label(home)}，登录入口 {bank_response_label(entry)}。")
+    return {**row, "匿名访问风险": risk, "HTTP 层访问风险": entry["HTTP 层访问风险"], "账户与交易风控": "未知"}
+
+
+def bank_response_label(page):
+    label = STATUS_ZH.get(page["status"], page["status"])
+    return f"{label}（HTTP {page['HTTP']}）" if page.get("HTTP") is not None else label
+
+
+def bank_report(region, custom, family, request=https_request):
+    report = []
+    for group, name, home, login in BANKS:
+        if region not in ("all", group):
+            continue
+        allowed = {urlsplit(home).hostname, urlsplit(login).hostname}
+        home_page = probe_page(home, family, allowed, request=request)
+        login_page = probe_page(login, family, allowed, request=request)
+        report.append(bank_site_row(name, group, "匿名登录入口", login_page, home=home_page))
+    for name, url in custom:
+        page = probe_page(url, family, {urlsplit(url).hostname}, request=request)
+        report.append(bank_site_row(name, "自定义", "公开入口", page))
+    return report
+
+
+BANK_BROWSER_CHILD = r'''
+import ipaddress
+import json
+import socket
+import sys
+from urllib.parse import urlsplit
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    print(json.dumps({"unavailable": "当前 Python 未安装 Playwright"}))
+    sys.exit(0)
+
+config = json.load(sys.stdin)
+
+def public_host(host):
+    if host not in verified:
+        try:
+            records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            addresses = [ipaddress.ip_address(record[4][0]) for record in records]
+            verified[host] = bool(addresses) and all(ip.is_global and not ip.is_multicast for ip in addresses)
+        except (OSError, ValueError, UnicodeError):
+            verified[host] = False
+    return verified[host]
+
+def remember_page(row):
+    allowed = set(row["hosts"])
+    context = browser.new_context(accept_downloads=False, service_workers="block")
+    try:
+        def only_public_reads(route):
+            request = route.request
+            target = urlsplit(request.url)
+            host = target.hostname
+            if (request.method not in ("GET", "HEAD") or target.scheme != "https" or not host
+                    or target.port not in (None, 443) or target.username or target.password
+                    or (request.is_navigation_request() and host not in allowed) or not public_host(host)):
+                route.abort()
+            elif request.is_navigation_request():
+                # Playwright routing may only see the first URL of an HTTP redirect chain.
+                # Keep the browser request at the checked origin; HTTP preflight already reports redirects.
+                try:
+                    response = route.fetch(max_redirects=0, timeout=4500)
+                except Exception:
+                    route.abort()
+                    return
+                try:
+                    if response.status in (301, 302, 303, 307, 308):
+                        route.abort()
+                    else:
+                        route.fulfill(response=response)
+                finally:
+                    response.dispose()
+            else:
+                route.continue_()
+
+        context.route("**/*", only_public_reads)
+        page = context.new_page()
+        last_document = {}
+
+        def remember_response(response):
+            request = response.request
+            if request.resource_type == "document" and request.frame == page.main_frame:
+                last_document.update(url=response.url, code=response.status,
+                                     challenge=response.header_value("cf-mitigated") == "challenge")
+
+        page.on("response", remember_response)
+        # No clicks, no auth inputs, no downloads, no retry or alternate browser parameters after a block.
+        page.goto(row["url"], wait_until="domcontentloaded", timeout=9000)
+        page.wait_for_timeout(1200)
+        final_url = urlsplit(page.url)
+        if final_url.scheme != "https" or final_url.hostname not in allowed:
+            return {"index": row["index"], "reason": "浏览器未停在本入口已核验的 HTTPS 主机"}
+        document = last_document if last_document.get("url", "").split("#", 1)[0] == page.url.split("#", 1)[0] else {}
+        observed = page.evaluate("""() => {
+          const visible = e => e.getClientRects().length > 0 && getComputedStyle(e).visibility === 'visible' &&
+                               !e.closest('[hidden],[aria-hidden=true]') && !e.disabled;
+          const list = (s, f) => Array.from(document.querySelectorAll(s)).filter(visible).slice(0, 10).map(f);
+          return {
+            title: document.title.slice(0, 180),
+            headings: list('h1', e => e.textContent.trim().slice(0, 180)),
+            text: Boolean(document.body && document.body.innerText.trim()),
+            password: list('input[type=password]:not([autocomplete=new-password])', Boolean).length > 0,
+            passkey: list('input[autocomplete~=username][autocomplete~=webauthn]', Boolean).length > 0,
+            buttons: list('button', e => (e.getAttribute('aria-label') || e.innerText).trim().slice(0, 160)),
+            images: list('img[alt]', e => e.complete && e.naturalWidth > 0 ? e.alt.trim().slice(0, 160) : '')
+          };
+        }""")
+        return {"index": row["index"], "host": final_url.hostname, "code": document.get("code"),
+                "challenge": document.get("challenge"), **observed}
+    except Exception as error:
+        return {"index": row["index"], "error_type": type(error).__name__}
+    finally:
+        context.close()
+
+try:
+    with sync_playwright() as runtime:
+        options = dict(headless=True, chromium_sandbox=True, timeout=9000,
+                       args=["--disable-background-networking", "--disable-extensions", "--no-proxy-server", "--no-first-run"])
+        if config.get("executable"):
+            options["executable_path"] = config["executable"]
+        browser = runtime.chromium.launch(**options)
+        verified = {}
+        try:
+            rows = [remember_page(row) for row in config["targets"]]
+        finally:
+            browser.close()
+        print(json.dumps({"rows": rows}))
+except Exception as error:
+    print(json.dumps({"unavailable": "无法启动带浏览器沙箱的 Chromium", "error_type": type(error).__name__}))
+'''
+
+
+def bank_browser_evidence(observed):
+    reason = observed.get("reason") or observed.get("error_type")
+    if reason:
+        return result("unavailable", 原因=clean(reason))
+    titles = [clean(observed.get("title") or ""), *string_list(observed.get("headings"))]
+    signal_name = None
+    if observed.get("challenge") is True:
+        signal_name = CHALLENGE_HEADER
+    else:
+        for pattern, signal_text in ((CHALLENGE_HEADING, CHALLENGE_TITLE), (DENIAL_HEADING, DENIAL_TITLE),
+                                     (MAINTENANCE_HEADING, MAINTENANCE_TITLE)):
+            if any(pattern.search(title) for title in titles):
+                signal_name = signal_text
+                break
+    controls = []
+    if observed.get("password") is True:
+        controls.append("可见密码输入控件")
+    if observed.get("passkey") is True:
+        controls.append("可见通行密钥输入控件")
+    if all(any(QR_LOGIN_ACTION.fullmatch(text) for text in string_list(observed.get(key))) for key in ("buttons", "images")):
+        controls.append("已渲染扫码登录控件")
+    code = observed.get("code")
+    status = classify_http(code, signal_name) if type(code) is int else "challenge" if signal_name in (
+        CHALLENGE_HEADER, CHALLENGE_TITLE) else "denied" if signal_name == DENIAL_TITLE else "unavailable"
+    assessment = bank_endpoint_risk({"status": status, "HTTP": code, "HTML登录控件": controls,
+                                     "HTML有正文样本": bool(observed.get("text") or controls)}, is_login=True)
+    if assessment["level"] == "low":
+        assessment["依据"] = "隔离浏览器渲染后观测到" + "、".join(controls) + "。"
+    return result(status, 主机=clean(observed.get("host") or ""), HTTP=code, 信号=signal_name,
+                  已渲染登录控件=controls if status == "http_ok" else [], 可见页面正文=bool(observed.get("text")),
+                  匿名浏览器访问风险=assessment,
+                  范围="隔离的 Chromium 匿名页面观察。未点击、登录或提交数据。")
+
+
+def bank_browser_run(targets):
+    bubblewrap = shutil.which("bwrap")
+    if not sys.platform.startswith("linux") or not bubblewrap:
+        return skipped("渲染需 Linux 上已有 Bubblewrap 和 Playwright/Chromium"), []
+    if os.geteuid() == 0:
+        return skipped("当前为 root，浏览器模式保持 Chromium 沙箱，需要普通用户运行"), []
+    executable = next((path for name in ("chromium", "google-chrome", "google-chrome-stable", "chromium-browser")
+                       if (path := shutil.which(name))), None)
+    browser_cache = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or str(
+        Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "ms-playwright")
+    # Read-only host mounts and a private tmpfs keep browser state out of the host's persistent filesystem.
+    argv = [bubblewrap, "--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--ro-bind", "/", "/",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/dev/shm", "--chdir", "/tmp",
+            "--unsetenv", "DISPLAY", "--unsetenv", "WAYLAND_DISPLAY", "--unsetenv", "DBUS_SESSION_BUS_ADDRESS",
+            "--unsetenv", "SSH_AUTH_SOCK", "--unsetenv", "XAUTHORITY", "--unsetenv", "DBUS_SYSTEM_BUS_ADDRESS",
+            *[argument for key in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+              for argument in ("--unsetenv", key)],
+            "--setenv", "XDG_CACHE_HOME", "/tmp/cache", "--setenv", "XDG_CONFIG_HOME", "/tmp/config",
+            "--setenv", "XDG_RUNTIME_DIR", "/tmp", "--setenv", "TMPDIR", "/tmp",
+            "--setenv", "PLAYWRIGHT_BROWSERS_PATH", browser_cache,
+            sys.executable, "-B", "-c", BANK_BROWSER_CHILD]
+    probe, data = run_json_tool(argv, 14 + 12 * len(targets), input_text=json.dumps({"targets": targets, "executable": executable}),
+                                expose_error=False)
+    if data is None:
+        return {**probe, "原因": "隔离运行失败、系统限制命名空间，或浏览器超过时限"}, []
+    if data.get("unavailable"):
+        return skipped(clean(data["unavailable"])), []
+    return result("ok"), as_list(data.get("rows"))
+
+
+def bank_section(args, family, render_browser=bank_browser_run, request=https_request):
+    rows = bank_report(args.bank_region, args.bank, family, request=request)
+    configured = [(login, sorted({urlsplit(home).hostname, urlsplit(login).hostname}))
+                  for group, _, home, login in BANKS if args.bank_region in ("all", group)]
+    configured += [(url, [urlsplit(url).hostname]) for _, url in args.bank]
+    tasks = []
+    for idx, ((url, allowed), row) in enumerate(zip(configured, rows)):
+        page = row[row["匿名访问风险"]["评估入口"]]
+        if not args.bank_browser:
+            row["浏览器渲染"] = skipped("按参数跳过")
+        elif family != socket.AF_UNSPEC:
+            row["浏览器渲染"] = skipped("此项使用系统默认地址族，仅在 --family auto 时运行")
+        elif page["status"] != "http_ok":
+            row["浏览器渲染"] = skipped("前置匿名请求未正常完成，保留已有响应")
+        elif len(tasks) >= 8:
+            row["浏览器渲染"] = skipped("本轮浏览器观测上限为 8 个入口")
+        else:
+            tasks.append({"index": idx, "url": url, "hosts": allowed})
+    if tasks:
+        started, observed = render_browser(tasks)
+        by_index = {row.get("index"): row for row in observed if isinstance(row, dict)}
+        for target in tasks:
+            idx = target["index"]
+            rows[idx]["浏览器渲染"] = (bank_browser_evidence(by_index[idx]) if idx in by_index else
+                                         started if started["status"] != "ok" else result("unavailable", 原因="缺少该入口的浏览器观测"))
+    return {"边界": BANK_SCOPE, "风险规则": "HTTP 层低风险表示收到 HTML 且未观察到拦截。"
+            "静态和浏览器的登录控件证据分别保留，高为拒绝，中为挑战或限速。", "站点": rows}
+
+
+def json_payload(detail, body):
+    if detail["status"] != "ok" or detail.get("HTTP") != 200:
+        return None
+    try:
+        value = json.loads(body)
+        return value if isinstance(value, dict) else None
+    except (ValueError, UnicodeError):
+        return None
+
+
+def canonical_ip(value, version=0):
+    try:
+        address = ipaddress.ip_address(value) if isinstance(value, str) and "%" not in value else None
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return None
+    if address is not None and (not version or address.version == version) and public_ip(address):
+        return str(address)
+    return None
+
+
+def egress(family, request=https_request):
+    version = 4 if family == socket.AF_INET else 6
+    trace, _, body = request("https://www.cloudflare.com/cdn-cgi/trace", family, limit=4096)
+    data = proc_kv(body.decode("utf-8", "replace"), "=") if trace["status"] == "ok" and trace.get("HTTP") == 200 else {}
+    cf_ip = canonical_ip(data.get("ip"), version)
+    ipify_host = "api.ipify.org" if version == 4 else "api6.ipify.org"
+    echo, _, body = request(f"https://{ipify_host}/", family, limit=128)
+    echo_ip = canonical_ip(body.decode("ascii", "replace").strip(), version) if echo["status"] == "ok" and echo.get("HTTP") == 200 else None
+    checks = {"Cloudflare": {"地址": cf_ip, "探测": trace}, "ipify": {"地址": echo_ip, "探测": echo}}
+    addresses = list(dict.fromkeys(ip for ip in (cf_ip, echo_ip) if ip))
+    by_count = {0: "unavailable", 1: "partial", 2: "inconsistent"}
+    status = "ok" if cf_ip and cf_ip == echo_ip else by_count[len(addresses)]
+    return result(status, 出口IP=addresses[0] if addresses else None, 出口候选=addresses, 出口观测=checks,
+                  Cloudflare边缘点=clean(data.get("colo", "")), 来源地区提示=clean(data.get("loc", "")))
+
+
+def ipwho_profile(address, family, request):
+    lookup, _, body = request("https://ipwho.is/" + address, family)
+    meta = json_payload(lookup, body)
+    if not meta or meta.get("success") is not True or canonical_ip(meta.get("ip")) != address:
+        return result("unavailable", 请求=lookup)
+    conn = as_dict(meta.get("connection"))
+    return result("ok", 国家地区=country_code(meta.get("country_code")), 城市=clean(meta.get("city") or ""),
+                  ASN=asn_number(conn.get("asn")), 运营商=clean(conn.get("isp") or ""), 组织=clean(conn.get("org") or ""))
+
+
+def as_dict(value):
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value):
+    return value if isinstance(value, list) else []
+
+
+def country_code(value):
+    return value.upper() if isinstance(value, str) and re.fullmatch(r"[A-Za-z]{2}", value) and value.upper() != "ZZ" else None
+
+
+def asn_number(value):
+    match = re.fullmatch(r"(?:AS)?([0-9]{1,10})", str(value), re.I)
+    return int(match.group(1)) if match and 0 < int(match.group(1)) < 4294967295 else None
+
+
+def ip2location_profile(address, family, request):
+    query = urlencode({"ip": address, "format": "json"})
+    detail, _, body = request("https://api.ip2location.io/?" + query, family)
+    meta = json_payload(detail, body)
+    if not meta or canonical_ip(meta.get("ip")) != address:
+        return result("unavailable", 请求=detail, 开放代理="未知")
+    proxy = meta.get("is_proxy")
+    proxy_result = "listed" if proxy is True else "not_listed" if proxy is False else "unavailable"
+    return result("ok" if proxy_result != "unavailable" else "partial", 国家地区=country_code(meta.get("country_code")),
+                  城市=clean(meta.get("city_name") or ""), ASN=asn_number(meta.get("asn")),
+                  组织=clean(meta.get("as") or ""), 开放代理=result(proxy_result),
+                  说明="免密钥响应的代理字段只按开放代理线索解读。")
+
+
+def proxycheck_profile(address, family, request):
+    detail, _, body = request(f"https://proxycheck.io/v3/{address}?tag=0", family, headers={"Accept": "application/json"})
+    data = json_payload(detail, body) or {}
+    api_status = data.get("status")
+    if api_status not in ("ok", "warning"):
+        return result("unavailable", 请求=detail, API状态=clean(api_status or "") or None)
+    row = next((row for key, row in data.items() if canonical_ip(key) == address), None)
+    if not isinstance(row, dict):
+        return result("unavailable", 请求=detail, API状态=api_status, 原因="响应没有此 IP 的数据")
+    detections = as_dict(row.get("detections"))
+    flags = {name: detections.get(key) if type(detections.get(key)) is bool else None for key, name in (
+        ("proxy", "代理"), ("vpn", "VPN"), ("tor", "Tor"), ("anonymous", "匿名化"),
+        ("hosting", "托管"), ("compromised", "疑似失陷"), ("scraper", "抓取流量"))}
+
+    def score(key):
+        value = detections.get(key)
+        return value if type(value) is int and 0 <= value <= 100 else None
+
+    network = as_dict(row.get("network"))
+    location = as_dict(row.get("location"))
+    operator = as_dict(row.get("operator"))
+    attack_history = {clean(key, 60): value for key, value in as_dict(row.get("attack_history")).items()
+                      if type(value) is int and value > 0}
+    state = "ok" if any(value is not None for value in flags.values()) else "partial"
+    return result(state, API状态=api_status, 标记=flags, 供应商风险分_0至100=score("risk"),
+                  供应商检测置信度_0至100=score("confidence"), 网络类型=clean(network.get("type") or "") or None,
+                  ASN=asn_number(network.get("asn")), 组织=clean(network.get("organisation") or ""),
+                  国家地区=country_code(location.get("country_code") or location.get("isocode")),
+                  运营方=clean(operator.get("name") or "") or None, 运营方服务=string_list(operator.get("services")),
+                  供应商攻击记录=attack_history, 说明="分数与分类来自 Proxycheck.io。机房属性会影响其分数。")
+
+
+def ripe_lookup(endpoint, family, request, **params):
+    url = f"https://stat.ripe.net/data/{endpoint}/data.json?" + urlencode(params)
+    detail, _, body = request(url, family)
+    envelope = json_payload(detail, body)
+    return as_dict((envelope or {}).get("data")) if (envelope or {}).get("status") == "ok" else {}, detail
+
+
+def bgp_profile(address, family, request):
+    data, detail = ripe_lookup("network-info", family, request, resource=address)
+    origins = sorted({number for value in as_list(data.get("asns")) if (number := asn_number(value))})
+    try:
+        prefix = ipaddress.ip_network(data.get("prefix") or "")
+        valid = ipaddress.ip_address(address) in prefix
+    except ValueError:
+        valid = False
+    if not valid or not origins:
+        return result("unavailable", 请求=detail, 原因="RIPE RIS 未返回有效的覆盖前缀和起源 ASN")
+    validations = []
+    for origin in origins[:3]:
+        rpki, request_info = ripe_lookup("rpki-validation", family, request, resource=origin, prefix=str(prefix))
+        state = rpki.get("status")
+        if state in ("valid", "invalid_asn", "invalid_length", "unknown"):
+            validations.append(result("ok", ASN=origin, 验证=state))
+        else:
+            validations.append(result("unavailable", ASN=origin, 请求=request_info))
+    return result("ok", BGP前缀=str(prefix), 起源ASN=origins, RPKI=validations,
+                  未验证起源数=max(0, len(origins) - len(validations)))
+
+
+def doh_records(name, record_type, family, request):
+    # 这里只查询通用 PTR / A / AAAA。DNSBL 仍通过系统配置的解析器。
+    query = urlencode({"name": name, "type": record_type})
+    detail, _, body = request("https://cloudflare-dns.com/dns-query?" + query, family,
+                              headers={"Accept": "application/dns-json"})
+    data = json_payload(detail, body) or {}
+    answers = [item.get("data") for item in as_list(data.get("Answer"))
+               if isinstance(item, dict) and item.get("type") == record_type and isinstance(item.get("data"), str)]
+    return data.get("Status"), answers
+
+
+def ptr_profile(address, family, request):
+    ip = ipaddress.ip_address(address)
+    state, names = doh_records(ip.reverse_pointer, 12, family, request)
+    if state not in (0, 3):
+        return result("unavailable", DNS响应码=state)
+    names = list(dict.fromkeys(name.rstrip(".").lower() for name in names if valid_domain(name.rstrip("."))))[:4]
+    matches = []
+    for name in names:
+        state, forward = doh_records(name, 1 if ip.version == 4 else 28, family, request)
+        confirmed = any(canonical_ip(item) == address for item in forward) if state in (0, 3) else None
+        matches.append({"PTR": name, "正向解析回原IP": confirmed, "DNS响应码": state})
+    return result("ok", 反向DNS=matches, 说明="PTR 缺失或名称像住宅网，只能作为命名线索。")
+
+
+def provider_token(name):
+    value = os.environ.get(name, "").strip()
+    return value if re.fullmatch(r"[!-~]{1,1024}", value) else None
+
+
+def spur_profile(address, family, request, token):
+    if not token:
+        return skipped("未配置 Spur Context API 授权，专有代理服务和共享客户端行为未知")
+    detail, _, body = request("https://api.spur.us/v2/context/" + address, family,
+                              headers={"Token": token, "Accept": "application/json"})
+    data = json_payload(detail, body)
+    if not data or canonical_ip(data.get("ip")) != address:
+        return result("unavailable", 请求=detail)
+    client = as_dict(data.get("client"))
+    location = as_dict(data.get("location"))
+    tunnels = [{"类型": clean(item.get("type") or ""), "运营方": clean(item.get("operator") or ""),
+                "匿名": item.get("anonymous") is True} for item in as_list(data.get("tunnels"))[:20]
+               if isinstance(item, dict) and item]
+    return result("ok", 基础设施=clean(data.get("infrastructure") or ""), 国家地区=country_code(location.get("country")),
+                  城市=clean(location.get("city") or ""), 隧道=tunnels, 客户端代理=string_list(client.get("proxies")),
+                  客户端行为=string_list(client.get("behaviors")), 风险标签=string_list(data.get("risks")),
+                  服务=string_list(data.get("services")), 观测客户端数=client.get("count") if type(client.get("count")) is int else None)
+
+
+def string_list(value):
+    return [clean(item, 80) for item in as_list(value)[:25] if isinstance(item, str) and item]
+
+
+def iplocate_profile(address, family, request, token):
+    if not token:
+        return skipped("未配置 IPLocate API 授权")
+    detail, _, body = request("https://iplocate.io/api/lookup/" + address, family,
+                              headers={"X-API-Key": token, "Accept": "application/json"})
+    data = json_payload(detail, body)
+    if not data or canonical_ip(data.get("ip")) != address:
+        return result("unavailable", 请求=detail)
+    privacy = as_dict(data.get("privacy"))
+    indicators = {label: privacy.get(key) if type(privacy.get(key)) is bool else None for key, label in (
+        ("is_hosting", "托管"), ("is_proxy", "代理"), ("is_tor", "Tor"), ("is_vpn", "VPN"),
+        ("is_icloud_relay", "苹果中继"), ("is_abuser", "滥用"))}
+    return result("ok" if any(value is not None for value in indicators.values()) else "partial",
+                  国家地区=country_code(data.get("country_code")), 城市=clean(data.get("city") or ""), 标记=indicators)
+
+
+def dns_report(family):
+    name = "www.cloudflare.com"
+    start = time.monotonic()
+    try:
+        records = resolve(name, 443, socket.AF_UNSPEC, NET_TIMEOUT)
+        local = result("ok", 耗时_ms=monotonic_ms(start), 地址=list(dict.fromkeys(r[4][0] for r in records)))
+    except (OSError, UnicodeError) as exc:
+        local = result("unavailable", 耗时_ms=monotonic_ms(start), 错误类型=type(exc).__name__)
+    comparisons = {"系统DNS": local}
+    for kind, code in (("A", 1), ("AAAA", 28)):
+        query = urlencode({"name": name, "type": kind})
+        detail, _, body = https_request("https://cloudflare-dns.com/dns-query?" + query, family,
+                                        limit=8192, headers={"Accept": "application/dns-json"})
+        data = json_payload(detail, body)
+        records = (data or {}).get("Answer")
+        answers = [clean(item.get("data", "")) for item in (records if isinstance(records, list) else [])
+                   if isinstance(item, dict) and item.get("type") == code]
+        comparisons["Cloudflare_DoH_" + kind] = result("ok" if answers else "unavailable", 地址=answers,
+                                                       DNS响应码=(data or {}).get("Status"), 请求=detail)
+    return {"样本域名": name, "说明": "DNS/CDN 的答案可能随递归器和位置变化。DoH 连接本身使用系统 DNS。",
+            **comparisons}
+
+
+def dnsbl_query(name):
+    probe = run_tool(["dig", "-r", "+time=2", "+tries=1", "+noall", "+comments", "+answer", "-q", name, "-t", "A"], 4)
+    if probe["status"] == "skipped":
+        # NSS 不暴露 DNS 响应码。已知正反样本通过后，才使用其无地址结果。
+        try:
+            records = resolve(name, 25, socket.AF_INET, 4)
+        except socket.gaierror as exc:
+            no_address = (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME))
+            return "NSS", "NO_A" if exc.errno in no_address else None, []
+        except OSError:
+            return "NSS", None, []
+        return "NSS", "NOERROR", sorted({row[4][0] for row in records})
+    output = "\n".join(probe.get("输出", []))
+    header = re.search(r"\bstatus: ([A-Z]+)", output)
+    answers = sorted(set(re.findall(r"\bIN A ([0-9.]+)\s*$", output, re.M)))
+    return "DNS", header.group(1) if header else None, answers
+
+
+ZEN_CODES = {"127.0.0.2": "SBL", "127.0.0.3": "CSS", "127.0.0.4": "XBL", "127.0.0.5": "XBL",
+             "127.0.0.6": "XBL", "127.0.0.7": "XBL", "127.0.0.9": "DROP",
+             "127.0.0.10": "PBL", "127.0.0.11": "PBL"}
+
+
+def zen_controls(query=dnsbl_query):
+    mode, state, answers = query("2.0.0.127.zen.spamhaus.org.")
+    positive = state == "NOERROR" and "127.0.0.2" in answers and all(answer in ZEN_CODES for answer in answers)
+    if not positive:
+        return result("unavailable", 查询方式=mode, 控制返回=answers, 控制状态=state, 原因="已知列入样本未通过")
+    mode, state, answers = query("1.0.0.127.zen.spamhaus.org.")
+    if state not in ("NXDOMAIN", "NO_A") or answers:
+        return result("unavailable", 查询方式=mode, 控制返回=answers, 控制状态=state, 原因="已知未列入样本未通过")
+    return result("ok", 查询方式=mode, 验证="已知列入与未列入样本均通过")
+
+
+def zen_reputation(address, control, query=dnsbl_query):
+    if control["status"] != "ok":
+        return result("unavailable", 控制查询=control)
+    name = ipaddress.ip_address(address).reverse_pointer.rsplit(".", 2)[0] + ".zen.spamhaus.org."
+    mode, state, answers = query(name)
+    if state == "NOERROR" and answers and all(code in ZEN_CODES for code in answers):
+        verdict = "listed"
+    elif state in ("NXDOMAIN", "NO_A") and not answers:
+        verdict = "not_listed"
+    else:
+        verdict = "unavailable"
+    return result(verdict, 查询方式=mode, DNS响应码=state, 返回地址=answers,
+                  子名单=sorted({ZEN_CODES[code] for code in answers if code in ZEN_CODES}),
+                  说明="PBL 只表示邮件直发策略。127.255.255.* 响应是查询错误。")
+
+
+def feed_document(feed, family, request):
+    limit = feed.limit_mib * MIB
+    detail, headers, body = request(feed.url, family, timeout=22, limit=limit + 1,
+                                    headers={"Accept-Encoding": "gzip, identity"}, raw_response=True)
+    if detail["status"] != "ok" or detail.get("HTTP") != 200:
+        return result("unavailable", 请求=detail), b""
+    meta = {"HTTP最后修改": clean(headers.get("last-modified") or "") or None}
+    length = headers.get("content-length") or ""
+    if len(body) > limit or (length.isdigit() and int(length) != len(body)):
+        return result("unavailable", **meta, 原因="数据超过上限或未完整接收"), b""
+    encoding = (headers.get("content-encoding") or "identity").casefold()
+    if encoding == "gzip" or body.startswith(b"\x1f\x8b"):
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(body)) as stream:
+                body = stream.read(limit + 1)
+        except (OSError, EOFError, ValueError, zlib.error):
+            return result("unavailable", **meta, 原因="无法完整解压来源数据"), b""
+    elif encoding != "identity":
+        return result("unavailable", **meta, 原因="不支持的数据压缩格式"), b""
+    if len(body) > limit:
+        return result("unavailable", **meta, 原因="解压后超过读取上限"), b""
+    return result("ok", **meta), body
+
+
+def feed_timestamp(value):
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return datetime.fromtimestamp(value, timezone.utc)
+        if isinstance(value, str) and value.strip():
+            try:
+                timestamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+            except ValueError:
+                if re.fullmatch(r"\d{4}(?:-\d{2}){5}", value):
+                    timestamp = datetime.strptime(value, "%Y-%m-%d-%H-%M-%S")
+                else:
+                    timestamp = parsedate_to_datetime(value)
+            return timestamp.replace(tzinfo=timezone.utc) if timestamp.tzinfo is None else timestamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError, TypeError):
+        pass
+    return None
+
+
+def feed_items(feed, body, meta):
+    """Yield only the lookup key and the source's explanation for that row."""
+    if feed.layout in ("aws", "gcp"):
+        data = json.loads(body)
+        if not isinstance(data, dict):
+            raise ValueError("需要对象")
+        meta["源发布时间"] = data.get("createDate") or data.get("creationTime")
+        for row in as_list(data.get("prefixes")) + as_list(data.get("ipv6_prefixes")):
+            row = as_dict(row)
+            prefix = row.get("ip_prefix") or row.get("ipv6_prefix") or row.get("ipv4Prefix") or row.get("ipv6Prefix")
+            yield prefix, clean(f"{row.get('service', '')} {row.get('region', row.get('scope', ''))}")
+        return
+    for raw in io.BytesIO(body):
+        if len(raw) > 4096:
+            raise ValueError("单行超过读取上限")
+        line = raw.decode("utf-8").strip().lstrip("\ufeff")
+        if not line or line.startswith(("#", ";")):
+            if feed.layout == "ipsum" and line.startswith("# Last update:"):
+                meta["源发布时间"] = line.split(":", 1)[1].strip()
+            continue
+        if feed.layout in ("drop", "asn"):
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("需要对象")
+            if row.get("type") or "timestamp" in row:
+                meta.update(源发布时间=row.get("timestamp"), 数据版权=clean(row.get("copyright") or ""))
+                continue
+            key = "asn" if feed.layout == "asn" else "cidr"
+            yield row.get(key), clean(row.get("sblid") or row.get("asname") or "")
+        elif feed.layout == "ipsum":
+            parts = line.split()
+            if len(parts) != 2 or not parts[1].isascii() or not parts[1].isdigit() or len(parts[1]) > 3 or int(parts[1]) < 1:
+                raise ValueError("无效的 IPsum 计数")
+            yield parts[0], int(parts[1])
+        elif feed.layout == "apple":
+            prefix = line.split(",", 1)[0].strip('"')
+            if prefix.casefold() not in ("ip prefix", "ip_prefix", "network", "cidr", "prefix"):
+                yield prefix, "Apple 公布的中继出口网段"
+        else:
+            yield line, None
+
+
+def scan_feed(feed, addresses, origins, family, request, now):
+    fetched, body = feed_document(feed, family, request)
+    primary_failure = None
+    if fetched["status"] != "ok" and feed.fallback_url:
+        primary_failure = {"URL": feed.url, **fetched}
+        feed = replace(feed, url=feed.fallback_url)
+        fetched, body = feed_document(feed, family, request)
+    common = {"来源": feed.name, "来源URL": feed.url, "采集时间_UTC": now.isoformat(),
+              **{key: value for key, value in fetched.items() if key != "status"}}
+    if primary_failure:
+        common["主地址失败"] = primary_failure
+    if fetched["status"] != "ok":
+        return result("unavailable", **common), {}, Counter()
+    matches, counts = {}, Counter()
+    meta = {}
+    addresses = tuple(ipaddress.ip_address(address) for address in addresses)
+    exact = {str(address) for address in addresses}
+    invalid = 0
+    try:
+        for entry, note in feed_items(feed, body, meta):
+            if feed.layout == "asn":
+                number = asn_number(entry)
+                if number is None:
+                    invalid += 1
+                    continue
+                counts[0] += 1
+                if number in origins:
+                    matches[number] = [{"ASN": number, "来源记录": note}]
+                continue
+            try:
+                if not isinstance(entry, str):
+                    raise ValueError("缺少 IP 条目")
+                if feed.layout in ("address", "ipsum"):
+                    ip = ipaddress.ip_address(entry)
+                    key = str(ip)
+                    counts[ip.version] += 1
+                    if key in exact:
+                        matches[key] = [{"IP": key, **({"来源名单数": note} if note else {})}]
+                    continue
+                if "/" not in entry:
+                    raise ValueError("需要显式 CIDR")
+                network = ipaddress.ip_network(entry)
+            except ValueError:
+                invalid += 1
+                continue
+            counts[network.version] += 1
+            for address in addresses:
+                if address.version == network.version and address in network:
+                    rows = matches.setdefault(str(address), [])
+                    hit = {"网段": str(network), "来源记录": note, "前缀长度": network.prefixlen}
+                    if hit not in rows:
+                        rows.append(hit)
+                        rows.sort(key=lambda row: row["前缀长度"], reverse=True)
+                        del rows[4:]
+    except (TypeError, ValueError, UnicodeError) as exc:
+        return result("unavailable", **common, 原因=f"数据格式无法验证 ({type(exc).__name__})"), {}, Counter()
+    published = feed_timestamp(meta.get("源发布时间")) or feed_timestamp(fetched.get("HTTP最后修改"))
+    common.update(源更新时间_UTC=published.isoformat() if published else None)
+    if meta.get("数据版权"):
+        common["数据版权"] = meta["数据版权"]
+    if not counts or invalid > max(3, sum(counts.values()) // 100):
+        return result("unavailable", **common, 原因="缺少有效条目或解析错误过多", 无效行数=invalid), {}, Counter()
+    if published is None and feed.layout in ("drop", "asn", "ipsum"):
+        return result("unavailable", **common, 原因="来源更新时间缺失"), {}, counts
+    if published and feed.max_age_hours:
+        age_hours = (now - published).total_seconds() / 3600
+        if age_hours > feed.max_age_hours or age_hours < -6:
+            return result("stale", **common, 数据年龄_小时=round(age_hours, 1)), {}, counts
+    return result("ok", **common, 解析条目数=sum(counts.values())), matches, counts
+
+
+def feed_result(feed, scan, address, bgp):
+    info, matches, counts = scan
+    if info["status"] != "ok":
+        return info
+    if feed.layout == "asn":
+        origins = bgp.get("起源ASN", [])
+        if not origins:
+            return result("unavailable", 来源=feed.name, 原因="未取得 BGP 起源 ASN")
+        hits = [hit for origin in origins for hit in matches.get(origin, [])]
+    else:
+        if not counts[ipaddress.ip_address(address).version]:
+            return result("unsupported", 来源=feed.name, 原因="本次数据未包含此地址族的有效条目")
+        hits = matches.get(address, [])
+    return {**info, "status": "listed" if hits else "not_listed", "命中详情": hits}
+
+
+def evidence_coverage(successful, zen, providers, egress_state, geography, bgp):
+    def checked(*prefixes):
+        return [name for name in successful if name.startswith(prefixes)]
+
+    def coverage(names, enough, scope):
+        return result("ok" if enough else "partial" if names else "unavailable", 来源=names, 可支持判断=scope)
+
+    abuse = checked("Blocklist.de", "IPsum")
+    prefixes = checked("Spamhaus DROP IPv")
+    asns = checked("Spamhaus ASN-DROP")
+    mail = ["Spamhaus ZEN"] if zen["status"] in ("listed", "not_listed") else []
+    proxies = checked("X4BNet VPN", "Apple iCloud", "Tor Project")
+    proxycheck = providers["Proxycheck.io"]
+    api_proxy = []
+    for name in ("Proxycheck.io", "IPLocate"):
+        flags = providers[name].get("标记", {})
+        if all(type(flags.get(field)) is bool for field in ("代理", "VPN", "Tor")):
+            api_proxy.append(name)
+    open_proxy = as_dict(providers["IP2Location.io"].get("开放代理")).get("status") in ("listed", "not_listed")
+    if open_proxy:
+        proxies.append("IP2Location.io 开放代理")
+    if providers["Spur"]["status"] == "ok":
+        api_proxy.append("Spur")
+    anonymity_checked = bool(api_proxy or (open_proxy and checked("X4BNet VPN")))
+    hosting = checked("X4BNet 托管", "AWS 官方", "Google Cloud 官方")
+    if proxycheck.get("网络类型") or type(proxycheck.get("标记", {}).get("托管")) is bool:
+        hosting.append("Proxycheck.io")
+    if type(providers["IPLocate"].get("标记", {}).get("托管")) is bool:
+        hosting.append("IPLocate")
+    if providers["Spur"].get("基础设施"):
+        hosting.append("Spur")
+    locations = list(geography["各来源国家地区"])
+    has_bgp = bgp["status"] == "ok"
+    validated = {row["ASN"] for row in bgp.get("RPKI", []) if row.get("status") == "ok"}
+    origins = set(bgp.get("起源ASN", []))
+    return {
+        "出口观测": coverage(["Cloudflare / ipify"] if egress_state == "ok" else ["可用的回显响应"],
+                             egress_state in ("ok", "inconsistent"), "已观测的地址及回显站一致性。"),
+        "近期IP滥用": coverage(abuse, bool(abuse), "至少一个近期滥用数据源中的命中情况。"),
+        "网段威胁名单": coverage(prefixes, bool(prefixes), "公开 DROP 网段名单命中情况。"),
+        "起源ASN威胁名单": coverage(asns, bool(asns), "观测到的 BGP 起源 ASN 在 ASN-DROP 中的命中情况。"),
+        "邮件信誉": coverage(mail, bool(mail), "通过控制查询后，核对 ZEN 邮件子名单。"),
+        "代理与中继": coverage(api_proxy + proxies, anonymity_checked, "已查供应商和公开名单观测到的代理、VPN、Tor 或中继。"),
+        "机房与托管": coverage(hosting, bool(hosting), "已查云厂商和数据库中的托管归属线索。"),
+        "地理位置": coverage(locations, len(locations) >= 2, "地理库或回显站的国家地区及分歧。"),
+        "路由与验证": coverage((["RIPE RIS"] if has_bgp else []) + (["RIPE RPKI"] if validated else []),
+                              bool(has_bgp and origins and origins <= validated), "起源路由和已返回的 RPKI 状态。"),
+    }
+
+
+def strict_ip_summary(sources, zen, providers, egress_state, geography, bgp):
+    abuse, relay, hosting = [], [], []
+    for name, row in sources.items():
+        if row["status"] != "listed":
+            continue
+        if name.startswith(("Spamhaus", "Blocklist.de", "IPsum")):
+            abuse.append(name)
+        elif name.startswith(("Tor Project", "Apple", "X4BNet VPN")):
+            relay.append(name)
+        else:
+            hosting.append(name)
+    if zen["status"] == "listed" and set(zen.get("子名单", [])) - {"PBL"}:
+        abuse.append("Spamhaus ZEN " + "/".join(zen["子名单"]))
+    ip2location, spur, iplocate = (providers[name] for name in ("IP2Location.io", "Spur", "IPLocate"))
+    proxycheck = providers["Proxycheck.io"]
+    if as_dict(ip2location.get("开放代理")).get("status") == "listed":
+        relay.append("IP2Location.io 观察到开放代理标记")
+    if spur.get("客户端代理") or any(tunnel["匿名"] for tunnel in spur.get("隧道", [])):
+        relay.append("Spur 客户端代理或匿名隧道")
+    if spur.get("基础设施") == "DATACENTER":
+        hosting.append("Spur 基础设施分类")
+    privacy = iplocate.get("标记", {})
+    relay_types = [label for label in ("代理", "Tor", "VPN", "苹果中继") if privacy.get(label) is True]
+    if relay_types:
+        relay.append("IPLocate " + "/".join(relay_types))
+    if privacy.get("托管") is True:
+        hosting.append("IPLocate 托管标记")
+    if privacy.get("滥用") is True:
+        abuse.append("IPLocate 滥用标记")
+    proxy_flags = proxycheck.get("标记", {})
+    proxy_types = [name for name in ("代理", "VPN", "Tor", "匿名化") if proxy_flags.get(name) is True]
+    if proxy_types:
+        relay.append("Proxycheck.io " + "/".join(proxy_types))
+    if proxy_flags.get("托管") is True or proxycheck.get("网络类型") == "Hosting":
+        hosting.append("Proxycheck.io 托管分类")
+
+    successful = [name for name, row in sources.items() if row["status"] in ("listed", "not_listed")]
+    incomplete = [name for name, row in sources.items() if row["status"] in ("unavailable", "stale", "skipped")]
+    if zen["status"] not in ("listed", "not_listed"):
+        incomplete.append("Spamhaus ZEN")
+    if as_dict(ip2location.get("开放代理")).get("status") not in ("listed", "not_listed"):
+        incomplete.append("IP2Location.io 开放代理")
+    if proxycheck["status"] != "ok":
+        incomplete.append("Proxycheck.io 代理与风险分类")
+    coverage = evidence_coverage(successful, zen, providers, egress_state, geography, bgp)
+    recent_covered = coverage["近期IP滥用"]["status"] == "ok"
+    anonymity_covered = coverage["代理与中继"]["status"] == "ok"
+    conflicts = []
+    if egress_state == "inconsistent":
+        conflicts.append("两个回显站观察到不同出口，已逐个查询")
+    if geography["是否存在国家地区分歧"]:
+        conflicts.append("地区来源不一致")
+    if any(row.get("验证", "").startswith("invalid_") for row in bgp.get("RPKI", [])):
+        conflicts.append("RPKI 起源或前缀长度验证失败")
+    if proxy_flags.get("疑似失陷") is True:
+        conflicts.append("Proxycheck.io 有疑似失陷分类")
+    if hosting and proxycheck.get("网络类型") == "Residential":
+        conflicts.append("Proxycheck.io 标为住宅，但另有机房或托管证据")
+    spur_risks = spur.get("风险标签", [])
+    if abuse or relay:
+        verdict = "存在名单或代理关联信号"
+    elif spur_risks or conflicts:
+        verdict = "存在风险标签或归属异常，需留意"
+    elif hosting:
+        verdict = "有机房或托管关联，已查近期名单未见命中" if recent_covered else "有机房或托管关联，近期滥用名单未核实"
+    elif zen["status"] == "listed":
+        verdict = "观察到邮件直发策略名单命中"
+    elif recent_covered and anonymity_covered:
+        verdict = "已核查的近期滥用与代理来源未见命中，未公开行为未知"
+    elif recent_covered:
+        verdict = "已查近期滥用名单未见命中，代理覆盖有限"
+    elif anonymity_covered:
+        verdict = "已查代理来源未见关联，近期滥用名单未核实"
+    else:
+        verdict = "近期滥用名单或代理的可用观测不足，按分项结果解读"
+    return {"结论": verdict, "滥用与威胁证据": abuse, "代理与中继证据": relay, "机房托管证据": hosting,
+            "其他需留意的信号": conflicts, "Spur风险标签": spur_risks,
+            "Proxycheck网络分类": proxycheck.get("网络类型"),
+            "Proxycheck风险分_0至100": proxycheck.get("供应商风险分_0至100"),
+            "邮件仅PBL": zen.get("子名单") == ["PBL"],
+            "公开名单成功核对数": len(successful), "公开名单成功核对": successful, "数据缺失": incomplete,
+            "分项数据覆盖": coverage,
+            "住宅与共享代理": "仅汇报观测到的标签，公开名单和开放代理查询无法验证住宅或排除共享代理。",
+            "无统一纯净度百分比": "单站屏蔽、名单命中、托管属性和归属差异各有独立含义。"}
+
+
+def geography_report(egress_row, address, providers):
+    countries = {name: row["国家地区"] for name, row in providers.items() if row.get("国家地区")}
+    if egress_row["出口观测"]["Cloudflare"]["地址"] == address:
+        country = country_code(egress_row.get("来源地区提示"))
+        if country:
+            countries["Cloudflare 回显"] = country
+    return {"各来源国家地区": countries, "是否存在国家地区分歧": len(set(countries.values())) > 1,
+            "说明": "地理库和回显站提供各自估计，边缘节点位置与实际所在地可能不同。"}
+
+
+def checked_egress_families(family):
+    return [entry for entry in EGRESS_FAMILIES if family in (socket.AF_UNSPEC, entry[1])]
+
+
+def ip_quality_report(egresses, family, include_drop=True, request=https_request, dnsbl=dnsbl_query, now=None,
+                      use_credentials=True, feed_cap=24, workers=6):
+    now = now or datetime.now(timezone.utc)
+    owners = {address: (label, row) for label, row in egresses.items() for address in row.get("出口候选", [])}
+    if not owners:
+        return result("unavailable", 原因="未观测到公网出口地址", 出口列表=[])
+    versions = {ipaddress.ip_address(address).version for address in owners}
+    feeds = [replace(feed, limit_mib=min(feed.limit_mib, feed_cap)) for feed in reputation_feeds(versions, include_drop)]
+    spur_token = provider_token("SPUR_TOKEN") if use_credentials else None
+    locate_token = provider_token("IPLOCATE_API_KEY") if use_credentials else None
+    rows = []
+    # Separate feed workers from provider lookups, cap overlapping buffers and decompression.
+    with ThreadPoolExecutor(max_workers=workers) as pool, ThreadPoolExecutor(max_workers=1 if feed_cap < 24 else 2) as feed_pool:
+        controls = pool.submit(zen_controls, dnsbl)
+        jobs = {
+            address: {
+                "BGP": pool.submit(bgp_profile, address, family, request),
+                "IPWho": pool.submit(ipwho_profile, address, family, request),
+                "IP2Location.io": pool.submit(ip2location_profile, address, family, request),
+                "Proxycheck.io": pool.submit(proxycheck_profile, address, family, request),
+                "PTR": pool.submit(ptr_profile, address, family, request),
+                "Spur": pool.submit(spur_profile, address, family, request, spur_token),
+                "IPLocate": pool.submit(iplocate_profile, address, family, request, locate_token),
+            } for address in owners
+        }
+        scans = {feed: feed_pool.submit(scan_feed, feed, owners, set(), family, request, now)
+                 for feed in feeds if feed.layout != "asn"}
+        bgps = {address: address_jobs["BGP"].result() for address, address_jobs in jobs.items()}
+        origins = {origin for bgp in bgps.values() for origin in bgp.get("起源ASN", [])}
+        for feed in feeds:
+            if feed.layout == "asn" and origins:
+                scans[feed] = feed_pool.submit(scan_feed, feed, (), origins, family, request, now)
+        zen = {address: pool.submit(zen_reputation, address, controls.result(), dnsbl) for address in owners}
+        for address, (label, egress_row) in owners.items():
+            version = ipaddress.ip_address(address).version
+            providers = {name: job.result() for name, job in jobs[address].items() if name not in ("BGP", "PTR")}
+            bgp = bgps[address]
+            net_sources = {feed.name: feed_result(feed, scans[feed].result(), address, bgp)
+                           for feed in feeds if feed in scans and feed.version in (0, version)}
+            if version == 6:
+                net_sources["Tor Project 出口"] = result("unsupported", 原因="本脚本使用的 Tor 出口观测名单为 IPv4")
+                net_sources["IPsum 公共滥用名单汇总"] = result("unsupported", 原因="本脚本只使用该来源的 IPv4 数据")
+            if not include_drop:
+                net_sources["Spamhaus DROP / ASN-DROP"] = skipped("按参数跳过，以便短时间内重复诊断")
+            elif not origins:
+                net_sources["Spamhaus ASN-DROP"] = result("unavailable", 原因="未取得 BGP 起源 ASN")
+            geo = geography_report(egress_row, address, providers)
+            mail = zen[address].result()
+            summary = strict_ip_summary(net_sources, mail, providers, egress_row["status"], geo, bgp)
+            rows.append({"IP": address, "地址族": label, "严格评估": summary, "路由归属": bgp, "位置交叉核对": geo,
+                         "反向DNS": jobs[address]["PTR"].result(), "地址数据库": providers,
+                         "公开网段和黑名单": net_sources, "邮件信誉 Spamhaus ZEN": mail})
+    covered = all(dimension["status"] == "ok" for row in rows
+                  for dimension in row["严格评估"]["分项数据覆盖"].values())
+    return result("ok" if covered else "partial", 出口列表=rows,
+                  数据来源署名="VPS Diagnostics uses IP2Location.io IP geolocation web service (https://www.ip2location.io). "
+                             "Spamhaus DROP 数据由 The Spamhaus Project 提供。",
+                  说明="逐个核对两个回显服务观测到的出口。各网站的实时匿名响应在服务检测中独立显示。")
+
+
+def ping_target(target, family, count):
+    selector = "-6" if family == socket.AF_INET6 else "-4"
+    probe = run_tool(["ping", selector, "-n", "-c", str(count), "-i", "0.5", "-W", "2", target], count + 5)
+    output = "\n".join(probe.get("输出", []))
+    packets = re.search(r"(\d+) packets transmitted, (\d+) (?:packets )?received", output)
+    if not packets:
+        return probe
+    sent, received = (int(number) for number in packets.groups())
+    times = [float(x) for x in re.findall(r"time[=<]([\d.]+)\s*ms", output)]
+    deltas = [abs(next_rtt - rtt) for rtt, next_rtt in zip(times, times[1:])]
+    stats = result("ok" if received else "unavailable", 发出=sent, 收到=received,
+                   丢包百分比=round((sent - received) * 100 / max(1, sent), 2),
+                   RTT样本_ms=times, 相邻RTT差绝对值均值_ms=round(statistics.mean(deltas), 2) if deltas else None)
+    if times:
+        stats.update(最小_ms=min(times), 中位_ms=statistics.median(times), 最大_ms=max(times))
+    return stats
+
+
+def route_probe(label, host, family, samples, trace):
+    try:
+        addresses = resolve(host, 443, family, NET_TIMEOUT)
+        selected, _, _, _, endpoint = addresses[0]
+    except (OSError, UnicodeError, IndexError) as exc:
+        return result("dns_error", 目标=label, 主机=host, 错误类型=type(exc).__name__)
+    target = endpoint[0]
+    result_row = {"目标": label, "主机": host, "选用IP": target, "ICMP": ping_target(target, selected, samples)}
+    if not trace:
+        return result_row
+    selector = "-6" if selected == socket.AF_INET6 else "-4"
+    mtr = run_tool(["mtr", selector, "-n", "-r", "-w", "-c", "6", "-m", "24", target], 28)
+    result_row["MTR"] = mtr
+    if mtr["status"] != "ok":
+        result_row["Traceroute"] = run_tool(["traceroute", selector, "-n", "-q", "1", "-w", "1",
+                                               "-m", "24", target], 28)
+    return result_row
+
+
+def tcp_service(host, port, family):
+    deadline = time.monotonic() + 5
+    stage = "dns_error"
+    try:
+        records = resolve(host, port, family, deadline - time.monotonic())
+        stage = "tcp_error"
+        start = time.monotonic()
+        sock, peer = connect(records, deadline)
+        with sock:
+            return result("ok", 目标=host, 端口=port, 对端IP=peer, TCP连接_ms=monotonic_ms(start))
+    except (OSError, UnicodeError) as exc:
+        return result(stage, 目标=host, 端口=port, 错误类型=type(exc).__name__)
+
+
+def tcp_latency_samples(records, stop, count, interval):
+    timings, attempts, consecutive_failures = [], 0, 0
+    for _ in range(count):
+        if stop.is_set():
+            break
+        start = time.monotonic()
+        attempts += 1
+        try:
+            sock, _ = connect(records, start + 1)
+            with sock:
+                timings.append(monotonic_ms(start))
+            consecutive_failures = 0
+        except OSError:
+            consecutive_failures += 1
+            if consecutive_failures >= 4:
+                break
+        stop.wait(max(0, interval - (time.monotonic() - start)))
+    return result("ok" if timings else "unavailable", 尝试数=attempts, 成功数=len(timings),
+                  失败数=attempts - len(timings), TCP连接_ms=distribution(timings))
+
+
+def latency_baseline(host, port, family, count):
+    try:
+        records = resolve(host, port, family, 4)
+        if not records:
+            raise OSError("没有可用解析")
+        # 固定同一个已连通地址，避免 DNS 轮询或 IPv4/IPv6 回退混入前后对比。
+        sock, peer = connect(records, time.monotonic() + 3)
+        sock.close()
+        records = [item for item in records if item[4][0] == peer][:1]
+        baseline = tcp_latency_samples(records, threading.Event(), count, 0.25)
+        return dict(目标=host, 端口=port, 对端IP=peer, **baseline), records
+    except (OSError, UnicodeError) as exc:
+        return result("unavailable", 目标=host, 端口=port, 错误类型=type(exc).__name__), []
+
+
+def sample_under_load(operation, baseline, records):
+    if not records:
+        return operation(), skipped("空载阶段未建立测量用 TCP 连接")
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(tcp_latency_samples, records, stop, 240, 0.5)
+        try:
+            value = operation()
+        finally:
+            stop.set()
+        loaded = job.result()
+    idle_ms = baseline.get("TCP连接_ms", {})
+    load_ms = loaded["TCP连接_ms"]
+    if min(idle_ms.get("样本数", 0), load_ms["样本数"]) >= 3:
+        loaded["相比空载_中位增加_ms"] = round(load_ms["中位"] - idle_ms["中位"], 2)
+    if "P95" in idle_ms and "P95" in load_ms:
+        loaded["相比空载_P95增加_ms"] = round(load_ms["P95"] - idle_ms["P95"], 2)
+    if load_ms["样本数"] < 3:
+        loaded["说明"] = "成功样本少于 3，保留原始测量范围，省略延迟增量。"
+    return value, loaded
+
+
+def speed_report(family, size_mib, samples, proxy_port=None, collect_latency=True):
+    if size_mib == 0:
+        return skipped("HTTPS 吞吐数据量设置为 0")
+    down_size = size_mib * MIB
+    up_size = min(size_mib, 8) * MIB
+    body = os.urandom(up_size)
+    down_rows, up_rows = [], []
+    if collect_latency:
+        baseline, records = latency_baseline(CLOUDFLARE_SPEED_HOST, 443, family, 8)
+    else:
+        baseline, records = skipped("代理链路独立计时，直连握手延迟不用于该链路"), []
+    for _ in range(samples):
+        down_url = f"https://{CLOUDFLARE_SPEED_HOST}/__down?bytes={down_size}"
+        (down, _, _), down_latency = sample_under_load(
+            lambda: https_request(down_url, family, timeout=35, limit=down_size, transfer=True, proxy_port=proxy_port),
+            baseline, records)
+        if down.get("HTTP") != 200 or down.get("下载字节") != down_size:
+            down["status"] = "unavailable"
+            down.pop("下载_Mbps", None)
+        if collect_latency:
+            down["负载中TCP延迟"] = down_latency
+        down_rows.append(down)
+        (up, _, _), up_latency = sample_under_load(
+            lambda: https_request(f"https://{CLOUDFLARE_SPEED_HOST}/__up", family, timeout=35, limit=0,
+                                  headers={"Content-Type": "application/octet-stream"}, payload=body, proxy_port=proxy_port),
+            baseline, records)
+        if "上传_Mbps" not in up:
+            up["status"] = "unavailable"
+        if collect_latency:
+            up["负载中TCP延迟"] = up_latency
+        up_rows.append(up)
+
+    def median_of(rows, metric):
+        values = [row[metric] for row in rows if metric in row]
+        return round(statistics.median(values), 2) if values else None
+
+    valid = sum(row["status"] == "ok" for row in [*down_rows, *up_rows])
+    status = "ok" if valid == 2 * samples else "partial" if valid else "unavailable"
+    return result(status, 端点="speed.cloudflare.com", 每轮下载目标字节=down_size, 每轮上传目标字节=up_size,
+                  下载中位_Mbps=median_of(down_rows, "下载_Mbps"), 上传中位_Mbps=median_of(up_rows, "上传_Mbps"),
+                  空载TCP延迟=baseline, 下载=down_rows, 上传=up_rows,
+                  说明="单连接 HTTPS 短测。TCP 连接延迟仅用于所列测点和样本。")
+
+
+def numeric(value):
+    return type(value) in (int, float) and abs(value) < 10 ** 18
+
+
+def legacy_udp_receiver(data):
+    # iperf3 3.7 end.sum combines sender rate with receiver loss/jitter. Read receiver-side evidence separately.
+    line_format = re.compile(r"([0-9.]+)\s+([KMG]?bits/sec)\s+([0-9.]+)\s+ms\s+(\d+)\s*/\s*(\d+)\s+\(([0-9.]+)%\)\s+receiver\s*$")
+    server_text = data.get("server_output_text")
+    for line in (server_text if isinstance(server_text, str) else "").splitlines():
+        match = line_format.search(line)
+        if match:
+            rate, unit, jitter, lost, packets, loss = match.groups()
+            try:
+                return {"bits_per_second": float(rate) * {"bits/sec": 1, "Kbits/sec": 1000, "Mbits/sec": 10 ** 6,
+                                                        "Gbits/sec": 10 ** 9}[unit],
+                        "jitter_ms": float(jitter), "lost_packets": int(lost), "packets": int(packets),
+                        "lost_percent": float(loss)}, "远端接收汇总"
+            except ValueError:
+                continue
+    for origin in (data, as_dict(data.get("server_output_json"))):
+        samples = [as_dict(as_dict(interval).get("sum")) for interval in as_list(origin.get("intervals"))]
+        samples = [sample for sample in samples if sample.get("sender") is False and not sample.get("omitted")
+                   and numeric(sample.get("seconds")) and sample["seconds"] > 0 and numeric(sample.get("bytes"))]
+        if samples:
+            duration = sum(sample["seconds"] for sample in samples)
+            return {"bits_per_second": 8 * sum(sample["bytes"] for sample in samples) / duration}, "接收侧已报告区间聚合"
+    return {}, None
+
+
+def iperf_metrics(data, udp):
+    end = as_dict(data.get("end"))
+    sender, receiver = as_dict(end.get("sum_sent")), as_dict(end.get("sum_received"))
+    fallback = as_dict(end.get("sum"))
+    metrics = {}
+    if udp and not receiver and fallback:
+        sender = sender or fallback
+        receiver, basis = legacy_udp_receiver(data)
+        receiver = {**{key: fallback[key] for key in ("jitter_ms", "lost_percent", "packets", "lost_packets") if key in fallback},
+                    **receiver}
+        metrics["接收端速率依据"] = basis or "旧版 JSON 未提供可归属于接收端的速率"
+    for source, key in ((sender, "发送端_Mbps"), (receiver, "接收端_Mbps")):
+        value = source.get("bits_per_second")
+        if numeric(value):
+            metrics[key] = round(value / 1_000_000, 2)
+    for source, key, label in ((sender, "retransmits", "TCP重传"), (receiver, "jitter_ms", "UDP抖动_ms"),
+                               (receiver, "lost_percent", "UDP丢包百分比"), (receiver, "packets", "UDP接收端样本包"),
+                               (receiver, "lost_packets", "UDP丢失包")):
+        if numeric(source.get(key)):
+            metrics[label] = round(source[key], 3)
+    intervals = []
+    for item in as_list(data.get("intervals")):
+        sample = as_dict(as_dict(item).get("sum"))
+        if sample.get("omitted") or not numeric(sample.get("seconds")) or sample["seconds"] < 0.75:
+            continue
+        if numeric(sample.get("bits_per_second")):
+            intervals.append(round(sample["bits_per_second"] / 1_000_000, 2))
+    if intervals:
+        metrics.update(本端逐秒_Mbps=intervals, 本端速率分布_Mbps=distribution(intervals))
+    enough = ("接收端_Mbps" in metrics and (not udp or "UDP丢包百分比" in metrics))
+    return result("ok" if enough else "partial" if metrics else "unavailable", **metrics)
+
+
+def iperf_report(args, family):
+    if not args.iperf_host:
+        return skipped("可用 --iperf-host 指定已有且有权限使用的测速服务")
+    if not shutil.which("iperf3"):
+        return skipped("未找到 iperf3，不会安装测速组件")
+    selector = ["-4"] if family == socket.AF_INET else ["-6"] if family == socket.AF_INET6 else []
+    base = ["iperf3", *selector, "-c", args.iperf_host, "-p", str(args.iperf_port), "-J", "-i", "1"]
+    selected = getattr(args, "selected_projects", {"iperf-tcp", "iperf-udp"})
+    probe_host = args.latency_host or CLOUDFLARE_SPEED_HOST
+    if "iperf-tcp" not in selected:
+        baseline, records = result("not_selected"), []
+    elif probe_host.casefold() == args.iperf_host.casefold() and args.latency_port == args.iperf_port:
+        baseline, records = skipped("延迟探测需要与 iperf3 控制端口分开"), []
+    else:
+        baseline, records = latency_baseline(probe_host, args.latency_port, family, 20)
+    directions = (("本端→测速端", []), ("测速端→本端", ["-R"]))
+    tcp, udp = [], []
+    for label, flags in (directions if "iperf-tcp" in selected else []):
+        command = [*base, *flags, "-t", str(args.iperf_seconds), "-b", f"{args.iperf_mbps}M"]
+        (probe, data), loaded = sample_under_load(lambda: run_json_tool(command, args.iperf_seconds + 12), baseline, records)
+        tcp.append({"方向": label, **(iperf_metrics(data, udp=False) if data is not None else probe), "负载中TCP延迟": loaded})
+    if args.udp_mbps and "iperf-udp" in selected:
+        for label, flags in directions:
+            for payload_size in (1200, 1400):
+                command = [*base, *flags, "-u", "--get-server-output", "-l", str(payload_size), "-t", "5", "-b", f"{args.udp_mbps}M"]
+                probe, data = run_json_tool(command, 16)
+                udp.append({"方向": label, "报文负载字节": payload_size,
+                            **(iperf_metrics(data, udp=True) if data is not None else probe)})
+    return result(combined_status(tcp + udp),
+                  目标=args.iperf_host, 端口=args.iperf_port, TCP限速_Mbps=args.iperf_mbps, TCP每方向秒数=args.iperf_seconds,
+                  UDP限速_Mbps=args.udp_mbps, 空载TCP延迟=baseline, TCP=tcp,
+                  UDP=udp if udp else skipped("UDP 速率设为 0") if "iperf-udp" in selected else [],
+                  说明="负载延迟写明取样端点；UDP 报文大小比较可受分片等因素影响，路径 MTU 另测。")
+
+
+def mtu_report(host, family):
+    if not host:
+        return skipped("指定 --inbound-host 或 --iperf-host 后可测对应路径")
+    try:
+        kind, _, _, _, endpoint = resolve(host, 443, family, 4)[0]
+    except (OSError, UnicodeError, IndexError) as exc:
+        return result("dns_error", 目标=host, 错误类型=type(exc).__name__)
+    address = endpoint[0]
+    ipv4 = kind == socket.AF_INET
+    payloads = (1200, 1360, 1400, 1472 if ipv4 else 1452)
+    rows = []
+    for size in payloads:
+        if sys.platform.startswith("linux"):
+            flags = ["-4" if ipv4 else "-6", "-n", "-c", "1", "-W", "1", "-M", "do", "-s", str(size)]
+        elif sys.platform == "win32" and ipv4:
+            flags = ["-4", "-n", "1", "-w", "1000", "-f", "-l", str(size)]
+        elif sys.platform == "darwin" and ipv4:
+            flags = ["-n", "-c", "1", "-W", "1000", "-D", "-s", str(size)]
+        else:
+            return skipped("当前客户端没有适用的该地址族禁止分片 ICMP 命令")
+        observation = run_tool(["ping", *flags, address], 3)
+        message = " ".join(observation.get("输出", []) + [observation.get("提示", "")])
+        replied = observation["status"] == "ok" and bool(re.search(r"[=<]\s*[\d.]+\s*ms", message, re.I))
+        rows.append({"ICMP负载字节": size, "IP包字节": size + (28 if ipv4 else 48),
+                     "收到回显": replied, "探测": observation})
+    passed = [row["IP包字节"] for row in rows if row["收到回显"]]
+    return result("ok" if passed else "unavailable", 目标=host, 目标地址=address,
+                  最大已观测通过的IP包字节=max(passed, default=None), 样本=rows,
+                  说明="ICMP 通过只给出观测下限；无应答可能是 ICMP 策略或丢包。")
+
+
+def recv_exact(sock, size, deadline):
+    output = bytearray()
+    while len(output) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("DNS 回包超过时限")
+        sock.settimeout(remaining)
+        part = sock.recv(size - len(output))
+        if not part:
+            raise OSError("对端提前关闭")
+        output.extend(part)
+    return bytes(output)
+
+
+def cloudflare_dns_query(identifier):
+    question = b"\x0acloudflare\x03com\x00\x00\x01\x00\x01"
+    return struct.pack("!6H", identifier, 0x0100, 1, 0, 0, 0) + question
+
+
+def dns_wire_result(query, reply):
+    if len(reply) < len(query) or reply[12:len(query)] != query[12:]:
+        return result("unavailable", 原因="DNS 回包未包含匹配的问题")
+    received_id, flags, questions, answers, _, _ = struct.unpack("!6H", reply[:12])
+    if received_id != int.from_bytes(query[:2], "big") or flags & 0xf800 != 0x8000 or questions != 1:
+        return result("unavailable", 原因="DNS 回包标识或类型无效")
+    rcode = flags & 15
+    truncated = bool(flags & 0x0200)
+    if rcode or truncated or not answers:
+        return result("partial" if truncated else "unavailable", DNS响应码=rcode, 回答数=answers, 回包截断=truncated)
+    index = len(query)
+    addresses = []
+    try:
+        for _ in range(answers):
+            while True:
+                length = reply[index]
+                index += 1
+                if length == 0:
+                    break
+                if length & 0xc0 == 0xc0:
+                    pointer = ((length & 63) << 8) | reply[index]
+                    if pointer >= index - 1:
+                        raise ValueError("DNS 压缩偏移无效")
+                    index += 1
+                    break
+                if length > 63:
+                    raise ValueError("DNS 标签长度无效")
+                index += length
+            answer_type, answer_class, _, rdata_len = struct.unpack_from("!HHIH", reply, index)
+            index += 10
+            end = index + rdata_len
+            if end > len(reply):
+                raise ValueError("DNS 资源记录未完整返回")
+            if (answer_type, answer_class, rdata_len) == (1, 1, 4):
+                addresses.append(str(ipaddress.IPv4Address(reply[index:end])))
+            index = end
+    except (IndexError, ValueError, struct.error):
+        return result("unavailable", DNS响应码=rcode, 原因="DNS 资源记录无效")
+    return result("ok" if addresses else "unavailable", DNS响应码=rcode, 回答数=answers, A记录=addresses)
+
+
+def cloudflare_wire_dns(address, family, transport):
+    start = time.monotonic()
+    query = cloudflare_dns_query(int.from_bytes(os.urandom(2), "big"))
+    port = 853 if transport == "DoT" else 53
+    datagram = transport == "UDP"
+    try:
+        with socket.socket(family, socket.SOCK_DGRAM if datagram else socket.SOCK_STREAM) as raw:
+            raw.settimeout(3)
+            raw.connect((address, port))
+            if datagram:
+                raw.send(query)
+                reply = raw.recv(4096)
+            else:
+                def exchange(sock):
+                    sock.sendall(struct.pack("!H", len(query)) + query)
+                    deadline = time.monotonic() + 3
+                    length = int.from_bytes(recv_exact(sock, 2, deadline), "big")
+                    if not 12 <= length <= 4096:
+                        raise OSError("DNS 帧长度不在采样范围内")
+                    return recv_exact(sock, length, deadline)
+
+                if transport == "DoT":
+                    with tls_context(()).wrap_socket(raw, server_hostname="one.one.one.one") as secured:
+                        reply = exchange(secured)
+                else:
+                    reply = exchange(raw)
+        return {**dns_wire_result(query, reply), "耗时_ms": monotonic_ms(start)}
+    except (OSError, ValueError) as exc:
+        return result("unavailable", 错误类型=type(exc).__name__, 耗时_ms=monotonic_ms(start))
+
+
+def curl_features():
+    probe = run_tool(["curl", "-q", "--version"], 3)
+    if probe["status"] != "ok":
+        return set()
+    for line in probe["输出"]:
+        if line.startswith("Features:"):
+            return set(line.partition(":")[2].split())
+    return set()
+
+
+def curl_protocol(url, family, version, features):
+    if "HTTP" + str(version) not in features:
+        return skipped(f"当前 curl 未声明 HTTP/{version} 支持")
+    address_flag = ["-4"] if family == socket.AF_INET else ["-6"] if family == socket.AF_INET6 else []
+    flag = "--http3-only" if version == 3 else "--http2"
+    output = r"%{http_version}\t%{http_code}\t%{remote_ip}\t%{time_connect}\t%{time_appconnect}\t%{time_starttransfer}"
+    # 使用 HEAD 避免下载任意正文。不跟随跳转，保留协议协商和响应状态。
+    probe = run_tool(["curl", "-q", *address_flag, flag, "--head", "--silent", "--show-error", "--noproxy", "*",
+                      "--connect-timeout", "4", "--max-time", "7", "--output", os.devnull, "--write-out", output,
+                      "--url", url], 9)
+    values = (probe.get("输出") or [""])[-1].split()
+    if probe["status"] != "ok" or len(values) != 6:
+        if any(term in probe.get("提示", "").lower() for term in ("unknown option", "not supported", "does not support")):
+            return skipped(f"当前 curl 无法执行 HTTP/{version} 指定选项")
+        return result("unavailable", 探测=probe)
+    negotiated, code, peer, tcp, tls, first = values
+    try:
+        return result("ok" if negotiated.split(".", 1)[0] == str(version) and int(code) >= 100 else "partial",
+                      请求协议=f"HTTP/{version}", 实际协商协议=f"HTTP/{negotiated}", HTTP=int(code), 对端IP=peer,
+                      建连_ms=round(float(tcp) * 1000, 1), TLS完成_ms=round(float(tls) * 1000, 1),
+                      首字节_ms=round(float(first) * 1000, 1))
+    except ValueError:
+        return result("unavailable", 原因="curl 未返回可识别的协议数据")
+
+
+def cloudflare_trace(url, family, request=https_request, proxy_port=None):
+    keywords = {"proxy_port": proxy_port} if proxy_port is not None else {}
+    probe, metadata, body = request(url, family, limit=4096, **keywords)
+    data = proc_kv(body.decode("utf-8", "replace"), "=") if probe.get("HTTP") == 200 and probe["status"] == "ok" else {}
+    visible_ip = canonical_ip(data.get("ip"))
+    fields = {key: clean(data.get(key) or "", 64) for key in ("colo", "loc", "warp", "gateway", "http", "tls")}
+    return result("ok" if visible_ip and fields["colo"] else "unavailable", 出口IP=visible_ip, 边缘节点=fields["colo"],
+                  估计国家地区=fields["loc"], WARP=fields["warp"], Gateway=fields["gateway"],
+                  Trace协议=fields["http"], Trace_TLS=fields["tls"], CF_Ray=clean(metadata.get("cf-ray") or ""), 探测=probe)
+
+
+def cloudflare_site(url, family, features):
+    detail, headers, body = https_request(url, family)
+    code = detail.get("HTTP")
+    trace_url = f"https://{urlsplit(url).hostname}/cdn-cgi/trace"
+    title_signal = page_signals(headers, body)[0] if code is not None else None
+    fields = {key: clean(headers[key], 150) for key in ("cf-ray", "cf-cache-status", "server", "alt-svc", "age", "cf-mitigated")
+              if headers.get(key)}
+    return result("ok" if code is not None else "unavailable", 主机=urlsplit(url).hostname,
+                  页面结果=classify_http(code, title_signal) if code is not None else detail["status"],
+                  边缘响应头=fields, HTTPS=detail, 专属Trace=cloudflare_trace(trace_url, family),
+                  HTTP2=curl_protocol(url, family, 2, features), HTTP3=curl_protocol(url, family, 3, features))
+
+
+CLOUDFLARED_METRICS = ("cloudflared_tunnel_ha_connections", "cloudflared_tunnel_active_streams",
+                       "cloudflared_tunnel_request_errors", "cloudflared_tcp_active_sessions")
+
+
+def tunnel_metrics(body):
+    totals = {}
+    targets = "|".join(CLOUDFLARED_METRICS)
+    pattern = re.compile(rf"^({targets})(?:\{{.*?\}})?\s+([0-9.+eE-]+)(?:\s+\d+)?$", re.M)
+    for key, raw in pattern.findall(body):
+        try:
+            value = float(raw)
+        except ValueError:
+            continue
+        if numeric(value):
+            totals[key] = totals.get(key, 0.0) + value
+    return totals
+
+
+def loopback_get(port, path, limit):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", path)
+        with conn.getresponse() as response:
+            return response.status, read_sample(response, limit)
+    except (OSError, http.client.HTTPException):
+        return None, b""
+    finally:
+        conn.close()
+
+
+def cloudflare_tunnel(port):
+    version = run_tool(["cloudflared", "--version"], 3)
+    service = run_tool(["systemctl", "is-active", "cloudflared"], 3) if sys.platform.startswith("linux") else skipped("客户端平台未使用 systemd")
+    if not port:
+        return {"程序": version, "服务": service, "本地指标": skipped("用 --cloudflare-tunnel-port 指定实际回环指标端口")}
+    ready, _ = loopback_get(port, "/ready", 512)
+    code, body = loopback_get(port, "/metrics", 512 * 1024)
+    metrics = tunnel_metrics(body.decode("utf-8", "replace")) if code == 200 else {}
+    return {"程序": version, "服务": service,
+            "本地指标": result("ok" if metrics and ready == 200 else "partial" if metrics or ready == 200 else "unavailable",
+                            回环端口=port, 就绪HTTP=ready, 指标HTTP=code, 已识别指标=metrics,
+                            说明="本地连接或就绪状态与公网域名的端到端响应分别显示。")}
+
+
+def cloudflare_report(args, family):
+    selected = getattr(args, "selected_projects", CF_PROJECTS)
+    features = curl_features() if selected & {"cf-http", "cf-site"} else set()
+
+    def check_family(entry):
+        label, kind, address = entry
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            trace_job = pool.submit(cloudflare_trace, CLOUDFLARE_TRACE, kind) if "cf-edge" in selected else None
+            protocols = ({name: pool.submit(cloudflare_wire_dns, address, kind, name) for name in ("UDP", "TCP", "DoT")}
+                         if "cf-dns" in selected else {})
+            doh = pool.submit(doh_records, "cloudflare.com", 1, kind, https_request) if protocols else None
+            http = ({f"HTTP{version}": pool.submit(curl_protocol, CLOUDFLARE_TRACE, kind, version, features) for version in (2, 3)}
+                    if "cf-http" in selected else {})
+            values = {}
+            if trace_job:
+                values["边缘Trace"] = trace_job.result()
+            if doh:
+                state, answers = doh.result()
+                dns = {key: job.result() for key, job in protocols.items()}
+                dns["DoH"] = result("ok" if state == 0 and answers else "unavailable", DNS响应码=state, 地址=answers)
+                values.update(公共DNS目标=address, DNS协议=dns)
+            values.update({key: job.result() for key, job in http.items()})
+            return label, values
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        checks = ([pool.submit(check_family, entry) for entry in checked_egress_families(family)]
+                  if selected & {"cf-edge", "cf-dns", "cf-http"} else [])
+        zone = pool.submit(cloudflare_site, args.cloudflare_site, family, features) if "cf-site" in selected and args.cloudflare_site else None
+        tunnel = pool.submit(cloudflare_tunnel, args.cloudflare_tunnel_port) if "cf-tunnel" in selected else None
+        families = dict(job.result() for job in checks)
+        report = {"地址族": families, "说明": "WARP 字段仅描述本次 Trace 请求；HTTP/3 用不允许 TCP 回退的探测。"}
+        if "cf-site" in selected:
+            report["自有站点"] = zone.result() if zone else skipped("可用 --cloudflare-site 指定自己的站点")
+        if tunnel:
+            report["Tunnel"] = tunnel.result()
+        return report
+
+
+def resource_snapshot():
+    counters = read_text("/proc/stat").split("\n", 1)[0].split()[1:9]
+    if len(counters) != 8 or not all(value.isdigit() for value in counters):
+        return None
+    pressure = {}
+    for name in ("cpu", "memory", "io"):
+        for kind, total in re.findall(r"^(some|full)\b[^\n]*\btotal=(\d+)", read_text(f"/proc/pressure/{name}"), re.M):
+            if (name, kind) != ("cpu", "full"):
+                pressure[f"{name}.{kind}"] = int(total)
+    leaf = Path("/sys/fs/cgroup")
+    for line in read_text("/proc/self/cgroup").splitlines():
+        if line.startswith("0::/"):
+            parts = Path(line[4:].lstrip("/")).parts
+            if ".." not in parts:
+                leaf = leaf.joinpath(*parts)
+            break
+    throttling = {key: int(value) for key, value in proc_kv(read_text(leaf / "cpu.stat"), " ").items()
+                  if key in ("nr_periods", "nr_throttled", "throttled_usec") and value.isdigit()}
+    return time.monotonic(), [int(value) for value in counters], pressure, throttling
+
+
+def resource_delta(before, after):
+    if before is None or after is None:
+        return skipped("本机没有可读取的 Linux CPU 计数器")
+    start, old_cpu, old_pressure, old_cgroup = before
+    stop, new_cpu, new_pressure, new_cgroup = after
+    duration = stop - start
+    if duration < 0.25:
+        return skipped("测量窗口过短")
+    ticks = [new - old for old, new in zip(old_cpu, new_cpu)]
+    elapsed_ticks = sum(ticks) if all(value >= 0 for value in ticks) else 0
+    pressure = {key: round((value - old_pressure[key]) / (duration * 10_000), 3)
+                for key, value in new_pressure.items() if key in old_pressure and value >= old_pressure[key]}
+    cgroup = {key: value - old_cgroup[key] for key, value in new_cgroup.items()
+              if key in old_cgroup and value >= old_cgroup[key]}
+    return result("ok", 采样窗口_秒=round(duration, 3), CPU被宿主机抢占百分比=round(ticks[7] * 100 / elapsed_ticks, 3)
+                  if elapsed_ticks else None, 等待IO百分比=round(ticks[4] * 100 / elapsed_ticks, 3) if elapsed_ticks else None,
+                  PSI阻塞百分比=pressure if pressure else skipped("未读到 PSI 累计计数"),
+                  当前cgroup_CPU限流计数增量=cgroup if cgroup else skipped("未读到 cgroup v2 cpu.stat 计数"),
+                  说明="CPU 与 PSI 基于测量窗口内增量，宿主机全局情况可能未暴露给虚拟机。")
+
+
+def inbound_report(args, family, outside=False):
+    listener = (skipped("客户端不会读取 VPS 的监听表") if outside else
+                run_tool(["ss", "-H", "-lntu"], 4))
+    tcp = tcp_service(args.inbound_host, args.inbound_tcp_port, family) if args.inbound_host else skipped(
+        "用 --inbound-host 和 --inbound-tcp-port 指定自己 VPS 的单个现有服务端口")
+    quic = curl_protocol(args.inbound_http3_url, family, 3, curl_features()) if args.inbound_http3_url else skipped(
+        "用 --inbound-http3-url 指定自有 HTTPS/3 服务；Hysteria2 使用自己的 QUIC 协议")
+    return {"测量位置": "当前客户端" if outside else "当前 VPS 或其网络命名空间",
+            "本机监听": listener, "显式目标TCP连接": tcp, "显式HTTPS服务QUIC": quic,
+            "说明": "TCP 仅完成建连。外部入站以客户端模式的结果为准；HTTP/3 只代表指定 HTTPS 服务。"}
+
+
+def client_proxy_report(args, family):
+    if not args.client_proxy_port:
+        return skipped("用 --client-proxy-port 指定本机已运行的 HTTP CONNECT 代理")
+    trace = cloudflare_trace(CLOUDFLARE_TRACE, family, proxy_port=args.client_proxy_port)
+    if trace["status"] != "ok":
+        return result("unavailable", Trace=trace, 原因="没有完成本机代理的端到端 Trace")
+    expected = args.expected_exit
+    actual = trace["出口IP"]
+    speed_trace = cloudflare_trace(f"https://{CLOUDFLARE_SPEED_HOST}/cdn-cgi/trace", family, proxy_port=args.client_proxy_port)
+    return result("ok", Trace=trace, 预期出口IP=expected, 预期地址匹配=(expected == actual) if expected else None,
+                  测速域名Trace=speed_trace, 两目的地出口一致=speed_trace["出口IP"] == actual if speed_trace["status"] == "ok" else None,
+                  HTTPS吞吐=speed_report(family, args.net_mib, args.net_samples, proxy_port=args.client_proxy_port,
+                                         collect_latency=False),
+                  说明="使用现有客户端 HTTP CONNECT 决策路由，目标地址族由代理配置决定。Trace 显示该目的地所见出口，测速目的地可走不同规则。")
+
+
+def mail_port(host, family):
+    deadline = time.monotonic() + NET_TIMEOUT
+    try:
+        records = resolve(host, 25, family, deadline - time.monotonic())
+        sock, peer = connect(records, deadline)
+        with sock:
+            return result("ok", 目标=host, 对端IP=peer, 端口=25, 说明="仅完成 TCP 连接")
+    except (OSError, UnicodeError) as exc:
+        return result("unavailable", 目标=host, 端口=25, 错误类型=type(exc).__name__)
+
+
+def public_report(family, workers=4):
+    def check_site(site):
+        label, url = site
+        return {"站点": label, **probe_page(url, family, {urlsplit(url).hostname})}
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(check_site, PUBLIC_SITES))
+
+
+def ip_report(family, include_drop, feed_cap=24, workers=6):
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {label: pool.submit(egress, kind) for label, kind, _ in checked_egress_families(family)}
+        exits = {label: job.result() for label, job in jobs.items()}
+    quality = ip_quality_report(exits, family, include_drop=include_drop, feed_cap=feed_cap, workers=workers)
+    for row in quality.get("出口列表", []):
+        exit_row = exits[row["地址族"]]
+        if exit_row.get("出口IP") == row["IP"]:
+            exit_row["IP数据库"] = row["地址数据库"]["IPWho"]
+    return {"公网出口": exits, "IP质量": quality}
+
+
+def network_report(args, client=False):
+    family = FAMILIES[args.family]
+    families = checked_egress_families(family)
+    selected = args.selected_projects
+    workers = 2 if args.read_only or args.feed_cap < 24 else 5
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        jobs, report = {}, {}
+
+        def queue_test(condition, key, operation, *values):
+            if condition:
+                jobs[key] = pool.submit(operation, *values)
+
+        ip = pool.submit(ip_report, family, not args.skip_spamhaus_drop, args.feed_cap, workers) if "ip" in selected else None
+        queue_test(selected & {"banks", "bank-browser"}, "银行", bank_section, args, family)
+        queue_test("dns" in selected, "DNS", dns_report, family)
+        queue_test("websites" in selected, "公开服务", public_report, family, min(4, workers))
+        queue_test(selected & CF_PROJECTS, "Cloudflare", cloudflare_report, args, family)
+        queue_test("inbound" in selected, "公网入站对照" if client else "公网入站和监听", inbound_report, args, family, client)
+        queue_test("mtu" in selected, "路径MTU", mtu_report, args.inbound_host or args.iperf_host, family)
+        queue_test("smtp" in selected and args.smtp_host, "SMTP出站", mail_port, args.smtp_host, family)
+        if "smtp" in selected and not args.smtp_host:
+            report["SMTP出站"] = skipped("可用 --smtp-host 指定自己的邮件服务器")
+
+        if "routes" in selected:
+            routes = [(f"Cloudflare {label}", target, kind, False) for label, kind, target in families]
+            if args.china_routes and family != socket.AF_INET6:
+                routes.extend((label, host, socket.AF_INET, True) for label, host in CHINA_ROUTES)
+            routes.extend((label, host, family, True) for label, host in args.route)
+            route_jobs = [pool.submit(route_probe, label, host, kind, args.ping_count, trace)
+                          for label, host, kind, trace in routes]
+            report["延迟及回程"] = {"样本": [job.result() for job in route_jobs],
+                                   "说明": "VPS 到目标的路径。中间跳丢包需结合末跳判断。"}
+        if ip:
+            report.update(ip.result())
+        report.update({key: job.result() for key, job in jobs.items()})
+    # 常规线路检查先完成，测速阶段独立取样。
+    capture_pressure = "pressure" in selected and bool(selected & {"https-speed", "iperf-tcp", "iperf-udp"})
+    before_speed = resource_snapshot() if capture_pressure else None
+    if "https-speed" in selected:
+        report["直连HTTPS吞吐" if client else "HTTPS吞吐"] = speed_report(family, args.net_mib, args.net_samples)
+    if selected & {"iperf-tcp", "iperf-udp"}:
+        report["持续双向与UDP" if client else "iperf3吞吐"] = iperf_report(args, family)
+    if "client-proxy" in selected:
+        report["客户端代理端到端"] = client_proxy_report(args, family)
+    if capture_pressure:
+        report["测速阶段资源争抢"] = resource_delta(before_speed, resource_snapshot())
+    return report
+
+
+def protected_options(args, available):
+    protected = argparse.Namespace(**vars(args))
+    notes = []
+    protected.feed_cap = 24
+    if args.read_only:
+        protected.bench_seconds = protected.disk_mib = protected.net_mib = 0
+        protected.iperf_host = None
+        protected.bank_browser = False
+        protected.feed_cap = 2
+        notes.append("只读巡检跳过主动 CPU、磁盘、网络吞吐和浏览器负载；信誉数据每份最多 2 MiB。")
+    elif available is not None and available < 256:
+        protected.feed_cap = 2
+        protected.disk_mib = min(protected.disk_mib, 16)
+        protected.net_mib = min(protected.net_mib, 8)
+        protected.bench_seconds = min(protected.bench_seconds, 1)
+        notes.append("可用内存少于 256 MiB，限制并发、名单缓冲和测试数据量。")
+        if available < 96:
+            protected.bench_seconds = protected.disk_mib = protected.net_mib = 0
+            protected.iperf_host = None
+            notes.append("可用内存少于 96 MiB，跳过主动负载。")
+    if protected.bank_browser and (available is None or available < 512):
+        protected.bank_browser = False
+        notes.append("浏览器需确认至少 512 MiB 可用内存，本次跳过。")
+    return protected, {"只读巡检": args.read_only, "可用内存_MiB": round(available, 1) if available is not None else None,
+                       "磁盘有效上限_MiB": protected.disk_mib, "每轮HTTPS下载上限_MiB": protected.net_mib,
+                       "信誉单份上限_MiB": protected.feed_cap, "自动调整": notes}
+
+
+def project_scope(args):
+    if args.offline:
+        return LOCAL_PROJECTS
+    if args.ip_only:
+        return {"ip"}
+    if args.cloudflare_only:
+        return CF_PROJECTS
+    if args.client_only:
+        return CLIENT_PROJECTS
+    return set(PROJECT_NAMES) - {"client-proxy"}
+
+
+def default_projects(args):
+    selected = project_scope(args).copy()
+    if not args.bank_browser:
+        selected.discard("bank-browser")
+    if args.client_only and args.client_proxy_port:
+        selected.discard("https-speed")
+    if args.read_only:
+        selected -= {"cpu", "memory", "disk", "https-speed", "iperf-tcp", "iperf-udp", "bank-browser"}
+    return selected
+
+
+def parse_project_selection(value, args):
+    allowed = project_scope(args)
+    selected = set()
+    for token in re.split(r"[,，\s]+", value.strip().lower()):
+        exclude = token.startswith("-")
+        token = token[1:] if exclude else token
+        numbers = re.fullmatch(r"([0-9]{1,2})(?:-([0-9]{1,2}))?", token)
+        if token == "all":
+            group = allowed
+        elif token == "default":
+            group = default_projects(args)
+        elif numbers:
+            first, last = int(numbers[1]), int(numbers[2] or numbers[1])
+            if not 1 <= first <= last <= len(PROJECTS):
+                raise ValueError(f"无效项目编号 {token}")
+            group = {key for key, _ in PROJECTS[first - 1:last]}
+        elif token in PROJECT_NAMES:
+            group = {token}
+        else:
+            raise ValueError(f"无法识别项目 {clean(token, 40) or '空值'}")
+        outside = group - allowed
+        if outside:
+            raise ValueError("当前运行模式不支持 " + ", ".join(sorted(outside)))
+        selected = selected - group if exclude else selected | group
+    if not selected:
+        raise ValueError("至少选择一个项目")
+    return selected
+
+
+def print_project_menu(args, stream):
+    allowed = project_scope(args)
+    defaults = default_projects(args)
+    print("VPS 诊断项目    [*] 默认选中", file=stream)
+    for index, (key, title) in enumerate(PROJECTS, 1):
+        if key in allowed:
+            mark = "*" if key in defaults else " "
+            print(f"{index:2}  [{mark}]  {title}  {key}", file=stream)
+    if "bank-browser" in allowed:
+        print("浏览器需要已有隔离环境；选中后会先做公开 HTTPS 核对。", file=stream)
+    print("iperf3、SMTP、自有站点等项目需要相应的目标参数。", file=stream)
+
+
+def choose_projects(args, input_stream, output_stream):
+    print_project_menu(args, output_stream)
+    while True:
+        print("输入编号或范围（如 6,10,18-20），all,-4 可全选后排除，回车选默认，q 退出 > ",
+              file=output_stream, end="", flush=True)
+        line = input_stream.readline()
+        if not line or line.strip().lower() in ("q", "quit"):
+            return None
+        try:
+            return parse_project_selection(line.strip() or "default", args)
+        except ValueError as exc:
+            print(str(exc), file=output_stream)
+
+
+def project_results(report, args, selected):
+    net = report["网络"]
+    cf = net.get("Cloudflare", {})
+    families = list(cf.get("地址族", {}).values())
+    bank = net.get("银行", {}).get("站点", [])
+    hardware = report.get("CPU与内存基准", {})
+    pressure = [row for row in (report.get("本机测试阶段资源争抢"), net.get("测速阶段资源争抢")) if row]
+    iperf = net.get("iperf3吞吐", net.get("持续双向与UDP", {}))
+    inbound = net.get("公网入站和监听", net.get("公网入站对照", {}))
+
+    def fold(rows, count_http=False):
+        values = []
+        reasons = []
+        for row in rows:
+            if not row:
+                continue
+            status = row.get("status", "ok")
+            if count_http and row.get("HTTP") is not None and status not in ("body_error", "redirect_incomplete", "redirect_unverified"):
+                status = "ok"
+            values.append(result(status))
+            if row.get("原因"):
+                reasons.append(row["原因"])
+        status = combined_status(values)
+        return result(status, **({"原因": reasons[0]} if status == "skipped" and reasons else {}))
+
+    def iperf_row(key):
+        values = iperf.get(key, iperf)
+        return fold(values) if isinstance(values, list) else values
+
+    available = {
+        "system": report.get("系统概况"), "cpu": hardware.get("分项", {}).get("cpu", hardware),
+        "memory": hardware.get("分项", {}).get("memory", hardware), "disk": report.get("磁盘基准"), "pressure": fold(pressure),
+        "ip": net.get("IP质量"), "dns": fold(row for row in net.get("DNS", {}).values() if isinstance(row, dict)),
+        "routes": fold(item.get("ICMP", item) for item in net.get("延迟及回程", {}).get("样本", [])),
+        "websites": fold(net.get("公开服务", []), count_http=True),
+        "banks": fold((row[row["匿名访问风险"]["评估入口"]] for row in bank), count_http=True),
+        "bank-browser": fold((row.get("浏览器渲染") for row in bank), count_http=True),
+        "https-speed": net.get("HTTPS吞吐", net.get("直连HTTPS吞吐")), "iperf-tcp": iperf_row("TCP"),
+        "iperf-udp": iperf_row("UDP"), "inbound": fold(inbound.get(key) for key in ("本机监听", "显式目标TCP连接", "显式HTTPS服务QUIC")),
+        "mtu": net.get("路径MTU"), "smtp": net.get("SMTP出站"),
+        "cf-edge": fold(row.get("边缘Trace") for row in families),
+        "cf-dns": fold(value for row in families for value in row.get("DNS协议", {}).values()),
+        "cf-http": fold(row.get(key) for row in families for key in ("HTTP2", "HTTP3")),
+        "cf-site": cf.get("自有站点"),
+        "cf-tunnel": fold(cf.get("Tunnel", {}).values()), "client-proxy": net.get("客户端代理端到端"),
+    }
+    rows = []
+    scoped = project_scope(args)
+    for index, (key, title) in enumerate(PROJECTS, 1):
+        if key not in scoped:
+            continue
+        row = (available.get(key) or skipped("缺少运行条件")) if key in selected else result("not_selected")
+        rows.append({"编号": index, "项目": title, "参数名": key, "status": row.get("status", "ok"),
+                     **({"原因": row["原因"]} if row.get("原因") else {})})
+    return rows
+
+
+def make_report(args):
+    start = time.monotonic()
+    started = datetime.now(timezone.utc).isoformat()
+    selected = getattr(args, "selected_projects", None)
+    if selected is None:
+        selected = parse_project_selection(args.tests, args) if args.tests is not None else default_projects(args)
+    if args.demo:
+        return demo_report(args, selected)
+    groups = cgroup_limits()
+    available = available_memory_mib(groups)
+    args = argparse.Namespace(**vars(args))
+    args.bank_browser = "bank-browser" in selected and not args.browser_forbidden
+    args, safeguards = protected_options(args, available)
+    args.selected_projects = selected
+
+    mode = "VPS 本机直连"
+    for enabled, label in ((args.client_only, "客户端端到端"), (args.ip_only, "仅 IP 诊断"),
+                           (args.cloudflare_only, "Cloudflare 专项"), (args.offline, "离线")):
+        if enabled:
+            mode = label
+    report = {"版本": VERSION, "启动时间_UTC": started, "网络模式": mode if args.offline else f"{mode} / {args.family}",
+              "运行保护": safeguards}
+    before = resource_snapshot() if "pressure" in selected else None
+    if "system" in selected:
+        report["系统概况"] = inventory(args.disk_dir, groups)
+    if selected & {"cpu", "memory"}:
+        cpu_input = report.get("系统概况") or {"cgroup": groups, "进程可用的逻辑CPU数": cpu_counts()[1]}
+        report["CPU与内存基准"] = local_benchmarks(cpu_input, args.bench_seconds, available,
+                                                 cpu="cpu" in selected, memory="memory" in selected)
+    if "disk" in selected:
+        report["磁盘基准"] = disk_benchmark(args.disk_dir, args.disk_mib)
+    if "pressure" in selected:
+        report["本机测试阶段资源争抢"] = resource_delta(before, resource_snapshot())
+    report["网络"] = (skipped("离线模式") if args.offline else network_report(args, client=args.client_only)
+                    if selected - LOCAL_PROJECTS else result("not_selected"))
+    report["项目结果"] = project_results(report, args, selected)
+    report["耗时_秒"] = round(time.monotonic() - start, 1)
+    return report
+
+
+def demo_report(args, selected):
+    # Documentation-only addresses and synthetic observations. Never call a live probe from this function.
+    report = {"版本": VERSION, "网络模式": "演示 / 全部数据为模拟", "启动时间_UTC": "模拟未启动测量",
+              "运行保护": {"只读巡检": args.read_only, "说明": "演示不联网，不启动浏览器，不执行基准。"},
+              "耗时_秒": 0.0, "网络": {}}
+    if "system" in selected:
+        report["系统概况"] = {"系统": "Debian 12", "架构": "x86_64", "进程可用的逻辑CPU数": 2,
+                           "内存": {"MemTotal": "2 GiB"}, "容量": {"当前用户可用_GiB": 36.8}}
+    if selected & {"cpu", "memory"}:
+        parts = {key: skipped("只读巡检") if args.read_only else result("ok") for key in ("cpu", "memory") if key in selected}
+        speeds = {}
+        if not args.read_only and "cpu" in parts:
+            speeds.update(CPU单线程_SHA256_MiB_s=647.2, CPU并行_SHA256_MiB_s=1112.8)
+        if not args.read_only and "memory" in parts:
+            speeds["内存复制_MiB_s"] = 11600.5
+        report["CPU与内存基准"] = result(combined_status(parts.values()), 分项=parts, **speeds)
+    if "disk" in selected:
+        report["磁盘基准"] = skipped("只读巡检") if args.read_only else result("ok", 数据_MiB=32, 文件系统="ext4",
+            顺序写入含同步_MiB_s=291.4, 顺序读取_MiB_s=512.7, 随机4KiB_单队列={"读取_IOPS": 8100, "写入含末尾同步_IOPS": 10500},
+            单次4KiB写入加fsync延迟_ms={"样本数": 24, "P95": 3.8})
+    if "pressure" in selected:
+        report["本机测试阶段资源争抢"] = skipped("只读巡检") if args.read_only else result("ok", CPU被宿主机抢占百分比=1.4, PSI阻塞百分比={"io.some": 2.7})
+
+    net = report["网络"]
+    if "ip" in selected:
+        ip = "2001:db8::42" if args.family == "6" else "198.51.100.42"
+        family_label = "IPv6" if args.family == "6" else "IPv4"
+        coverage = {name: result("unavailable" if name == "邮件信誉" else "ok") for name in
+                    ("出口观测", "近期IP滥用", "网段威胁名单", "起源ASN威胁名单", "邮件信誉", "代理与中继", "机房与托管", "地理位置", "路由与验证")}
+        quality = {"结论": "有机房或托管关联，已查近期名单未见命中", "分项数据覆盖": coverage,
+                   "公开名单成功核对数": 8, "数据缺失": ["Spamhaus ZEN 控制查询未通过"]}
+        net["公网出口"] = {family_label: result("ok", 出口IP=ip)}
+        net["IP质量"] = result("partial", 出口列表=[{"IP": ip, "地址族": family_label, "严格评估": quality,
+            "路由归属": result("ok", BGP前缀="2001:db8::/32" if args.family == "6" else "198.51.100.0/24", 起源ASN=[64500]),
+            "公开网段和黑名单": {"Spamhaus DROP": result("not_listed"), "Blocklist.de": result("not_listed")}}])
+    if selected & {"banks", "bank-browser"}:
+        samples = ((200, "http_ok", True), (200, "http_ok", False), (403, "denied", False), (403, "challenge", False),
+                   (429, "rate_limited", False), (None, "tls_error", False))
+        banks = []
+        for (group, name, _, _), (code, status, controls) in zip(BANKS, samples):
+            if args.bank_region not in (group, "all"):
+                continue
+            home = result("http_ok", HTTP=200, HTML有正文样本=True, HTML有页面标题或主标题=True)
+            page = result(status, HTTP=code, HTML有正文样本=status == "http_ok", HTML登录控件=["密码输入控件"] if controls else [])
+            row = bank_site_row(name, group, "匿名登录入口", page, home=home)
+            if "bank-browser" in selected:
+                row["浏览器渲染"] = (bank_browser_evidence({"code": 200, "password": True, "text": True}) if controls and not args.read_only and not args.browser_forbidden
+                                   else skipped("演示中保留静态观测"))
+            banks.append(row)
+        for name, _ in args.bank:
+            banks.append(bank_site_row(name, "自定义", "公开入口", result("http_ok", HTTP=200, HTML有正文样本=True, HTML有页面标题或主标题=True)))
+        net["银行"] = {"边界": BANK_SCOPE, "站点": banks}
+    if "dns" in selected:
+        net["DNS"] = {"系统DNS": result("ok", 耗时_ms=9.3, 地址=["192.0.2.20"]), "Cloudflare_DoH_A": result("ok", DNS响应码=0)}
+    if "routes" in selected:
+        samples = (("Cloudflare IPv6", 19.8, 0),) if args.family == "6" else (
+            ("广东电信", 157.2, 0), ("广东联通", 169.1, 0), ("广东移动", 186.3, 1.7))
+        net["延迟及回程"] = {"样本": [{"目标": carrier, "ICMP": result("ok", 中位_ms=rtt, 丢包百分比=loss)}
+                                        for carrier, rtt, loss in samples]}
+    if "websites" in selected:
+        net["公开服务"] = [{"站点": name, **result("http_ok" if code == 200 else "challenge", HTTP=code)} for name, code in
+                         (("Cloudflare", 200), ("YouTube", 200), ("Netflix", 200), ("ChatGPT", 403), ("Claude", 200), ("Gemini", 200))]
+    if "https-speed" in selected:
+        net["直连HTTPS吞吐" if args.client_only else "HTTPS吞吐"] = (skipped("只读巡检") if args.read_only else
+             result("ok", 下载中位_Mbps=286.4, 上传中位_Mbps=75.8, 空载TCP延迟_ms=17.3, 负载中TCP延迟中位_ms=28.6))
+    if selected & {"iperf-tcp", "iperf-udp"}:
+        net["持续双向与UDP" if args.client_only else "iperf3吞吐"] = skipped("只读巡检") if args.read_only else {
+            "TCP": [result("ok", 方向="本端→测速端", 接收端_Mbps=273.8, TCP重传=4),
+                    result("ok", 方向="测速端→本端", 接收端_Mbps=290.1, TCP重传=2)] if "iperf-tcp" in selected else [],
+            "UDP": [result("ok", 方向="本端→测速端", 报文负载字节=1200, UDP丢包百分比=0, UDP抖动_ms=1.1),
+                    result("ok", 方向="本端→测速端", 报文负载字节=1400, UDP丢包百分比=0.4, UDP抖动_ms=1.9)]
+            if "iperf-udp" in selected else [],
+            "目标": "192.0.2.18"}
+    if "inbound" in selected:
+        net["公网入站对照" if args.client_only else "公网入站和监听"] = {"本机监听": result("ok", 输出=["tcp LISTEN 0.0.0.0:443"]) if not args.client_only else skipped("客户端无法读 VPS 监听"),
+                                                                      "显式目标TCP连接": skipped("示例未指定入站目标")}
+    if "mtu" in selected:
+        net["路径MTU"] = result("ok", 最大已观测通过的IP包字节=1500, 目标="192.0.2.18")
+    for project, field, cause in (("smtp", "SMTP出站", "示例未配置自有邮件服务器"),
+                                  ("client-proxy", "客户端代理端到端", "示例未指定已有本机代理端口")):
+        if project in selected:
+            net[field] = skipped(cause)
+    if selected & CF_PROJECTS:
+        entry = {}
+        if "cf-edge" in selected:
+            entry["边缘Trace"] = result("ok", 边缘节点="SJC", WARP="off")
+        if "cf-dns" in selected:
+            entry["DNS协议"] = {"UDP": result("ok"), "TCP": result("ok"), "DoT": result("ok"), "DoH": result("ok")}
+        if "cf-http" in selected:
+            entry.update(HTTP2=result("ok", 实际协商协议="HTTP/2"), HTTP3=skipped("示例 curl 未声明 HTTP/3 支持"))
+        cf = {"地址族": {"IPv6" if args.family == "6" else "IPv4": entry} if entry else {}}
+        if "cf-site" in selected:
+            cf["自有站点"] = skipped("示例未配置自有域名")
+        if "cf-tunnel" in selected:
+            cf["Tunnel"] = {"本地指标": skipped("示例未配置 Tunnel 指标端口")}
+        net["Cloudflare"] = cf
+    report["项目结果"] = project_results(report, args, selected)
+    return report
+
+
+def render_tree(value, indent=""):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if isinstance(child, (dict, list)):
+                print(f"{indent}{key}")
+                render_tree(child, indent + "  ")
+            elif child is not None:
+                text = STATUS_ZH.get(child, child) if key == "status" else child
+                print(f"{indent}{'结果' if key == 'status' else key}  {text}")
+    elif isinstance(value, list):
+        for item in value:
+            if isinstance(item, (dict, list)):
+                print(f"{indent}-")
+                render_tree(item, indent + "  ")
+            else:
+                print(f"{indent}- {item}")
+
+
+def render(report, as_json, summary_only=False):
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    print(f"VPS 综合诊断 {VERSION}  ·  {report['网络模式']}")
+    outcomes = report.get("项目结果", [])
+    if outcomes:
+        counts = Counter(row["status"] for row in outcomes)
+        results = " / ".join(f"{STATUS_ZH[key]} {counts[key]}" for key in ("ok", "partial", "unavailable", "skipped", "not_selected") if counts[key])
+        print(f"项目汇总  已选 {len(outcomes) - counts['not_selected']}  ·  {results}  ·  耗时 {report['耗时_秒']:g} 秒")
+        for row in outcomes:
+            if row["status"] != "not_selected":
+                reason = f"  {row['原因']}" if "原因" in row else ""
+                print(f"  {row['编号']:02}  {STATUS_ZH.get(row['status'], row['status'])}  {row['项目']}{reason}")
+        excluded = [str(row["编号"]) for row in outcomes if row["status"] == "not_selected"]
+        if excluded:
+            print("未选项目编号  " + ", ".join(excluded))
+    for row in report["网络"].get("IP质量", {}).get("出口列表", []):
+        summary = row["严格评估"]
+        dimensions = summary["分项数据覆盖"]
+        covered = sum(row["status"] == "ok" for row in dimensions.values())
+        print(f"{row['地址族']} {row['IP']}  {summary['结论']}  （分项覆盖 {covered}/{len(dimensions)}）")
+    system = report.get("系统概况", {})
+    if system:
+        print(f"系统  {system.get('系统', '')} · {system.get('架构', '')} · "
+              f"{system.get('进程可用的逻辑CPU数', '?')} 逻辑 CPU · 内存 {system.get('内存', {}).get('MemTotal') or '未知'}")
+    local = report.get("CPU与内存基准", {})
+    for key, title in (("CPU单线程_SHA256_MiB_s", "CPU 单线程 SHA-256"), ("CPU并行_SHA256_MiB_s", "CPU 并行 SHA-256"),
+                       ("内存复制_MiB_s", "内存复制")):
+        if local.get(key) is not None:
+            print(f"{title}  {local[key]:g} MiB/s")
+    disk = report.get("磁盘基准", {})
+    if disk.get("status") == "ok":
+        print(f"磁盘  顺序写 {disk['顺序写入含同步_MiB_s']:g} / 读 {disk['顺序读取_MiB_s']:g} MiB/s")
+    net = report["网络"]
+    speed = net.get("HTTPS吞吐", net.get("直连HTTPS吞吐", {}))
+    if speed.get("下载中位_Mbps") is not None or speed.get("上传中位_Mbps") is not None:
+        def show_rate(metric):
+            value = speed.get(metric)
+            return f"{value:g} Mbps" if value is not None else "未知"
+        print(f"HTTPS 吞吐  下载 {show_rate('下载中位_Mbps')} / 上传 {show_rate('上传中位_Mbps')}")
+    for route in net.get("延迟及回程", {}).get("样本", []):
+        icmp = route.get("ICMP", {})
+        if icmp.get("中位_ms") is not None:
+            print(f"回程 {route['目标']}  中位 {icmp['中位_ms']:g} ms / 丢包 {icmp.get('丢包百分比', 0):g}%")
+    bank = report["网络"].get("银行", {})
+    sites = bank.get("站点", [])
+    counts = Counter(site["匿名访问风险"]["level"] for site in sites)
+    if counts:
+        summary = " / ".join(f"{label} {counts[level]}" for level, label in BANK_RISK_LABELS.items() if counts[level])
+        print(f"银行匿名访问风险  {summary}")
+        for site in sites:
+            risk = site["匿名访问风险"]
+            page = site[risk["评估入口"]]
+            http_risk = site["HTTP 层访问风险"]
+            browser = site.get("浏览器渲染", {}).get("匿名浏览器访问风险")
+            extra = f" / 浏览器 {browser['等级']}" if browser else ""
+            print(f"  {site['银行']}  HTTP 层 {http_risk['等级']} / 入口 {risk['等级']}"
+                  f"{extra}  {bank_response_label(page)}  {risk['依据']}")
+    cloudflare = report["网络"].get("Cloudflare", {})
+    for label, row in cloudflare.get("地址族", {}).items():
+        fields = []
+        if "边缘Trace" in row:
+            trace = row["边缘Trace"]
+            fields.extend([f"PoP {trace.get('边缘节点') or '未知'}", f"WARP {trace.get('WARP') or '未知'}"])
+        for key, display in (("HTTP2", "HTTP/2"), ("HTTP3", "HTTP/3")):
+            if key in row:
+                state = row[key]["status"]
+                fields.append(f"{display} {STATUS_ZH.get(state, state)}")
+        if "DNS协议" in row:
+            states = row["DNS协议"]
+            fields.append("DNS " + ", ".join(f"{kind} {STATUS_ZH.get(data['status'], data['status'])}" for kind, data in states.items()))
+        if fields:
+            print(f"Cloudflare {label}  " + " / ".join(fields))
+    if not summary_only:
+        print("\n详细观测")
+        render_tree({key: value for key, value in report.items() if key != "项目结果"})
+
+
+def bounded_int(minimum, maximum):
+    def parse(text):
+        value = int(text)
+        if not minimum <= value <= maximum:
+            raise argparse.ArgumentTypeError(f"允许 {minimum} 到 {maximum}")
+        return value
+    return parse
+
+
+def net_host(value):
+    if "%" not in value:
+        try:
+            return str(ipaddress.ip_address(value))
+        except ValueError:
+            if valid_domain(value):
+                return value
+    raise argparse.ArgumentTypeError("输入不带接口区域的 IP 地址或完整域名")
+
+
+def named_destination(text, validator):
+    name, sep, destination = text.partition("=")
+    if not sep or not name or name != clean(name, 64) or not destination:
+        raise argparse.ArgumentTypeError("输入 名称=目标，名称长度为 1 到 64 个字符")
+    return name, validator(destination)
+
+
+def bank_destination(value):
+    try:
+        parsed = https_url(value)
+        if parsed.query or parsed.fragment:
+            raise ValueError("自定义入口只接受无查询参数和片段的公开 URL")
+        value.encode("ascii")
+    except (ValueError, UnicodeError) as exc:
+        raise argparse.ArgumentTypeError(clean(exc)) from None
+    return value
+
+
+def global_ip_arg(value):
+    address = canonical_ip(value)
+    if address is None:
+        raise argparse.ArgumentTypeError("请输入一个有效的公网 IP 地址")
+    return address
+
+
+def parser():
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="只运行本机检测，便于离线巡检")
+    mode.add_argument("--ip-only", action="store_true", help="仅核对出口、IP归属、代理与信誉，不做银行和性能测试")
+    mode.add_argument("--client-only", action="store_true", help="在真实使用端运行，检查客户端线路、代理和外部入站")
+    mode.add_argument("--cloudflare-only", action="store_true", help="仅运行 Cloudflare 边缘、协议、DNS 和 Tunnel 诊断")
+    picker = cli.add_mutually_exclusive_group()
+    picker.add_argument("--menu", action="store_true", help="显示按编号选择项目的交互菜单")
+    picker.add_argument("--no-menu", action="store_true", help="终端中也直接执行默认项目")
+    picker.add_argument("--tests", metavar="项目列表", help="逗号分隔编号、范围或参数名，例如 6,10,18-20 或 all,-4")
+    picker.add_argument("--list-tests", action="store_true", help="列出编号和参数名，不执行检测")
+    cli.add_argument("--demo", action="store_true", help="输出明确标注的模拟报告，不执行实际检测")
+    cli.add_argument("--summary", action="store_true", help="只输出文本总览；JSON 始终包含完整明细")
+    cli.add_argument("--read-only", action="store_true", help="跳过所有主动性能负载和浏览器，保留轻量巡检")
+    cli.add_argument("--json", action="store_true", help="报告以 JSON 输出到 stdout")
+    cli.add_argument("--disk-dir", type=Path, default=Path.cwd(), help="匿名磁盘基准的挂载目录，默认当前目录")
+    cli.add_argument("--disk-mib", type=bounded_int(0, 1024), default=32, help="磁盘数据量 MiB，默认 32，0 跳过")
+    cli.add_argument("--bench-seconds", type=bounded_int(0, 10), default=1, help="CPU/内存每轮秒数，0 跳过")
+    cli.add_argument("--family", choices=FAMILIES, default="auto", help="公网请求地址族，默认 auto")
+    cli.add_argument("--skip-spamhaus-drop", action="store_true",
+                     help="跳过 DROP 和 ASN-DROP 下载，适合一小时内重复诊断；仍查询 ZEN")
+    cli.add_argument("--net-mib", type=bounded_int(0, 95), default=16, help="每轮 HTTPS 下载 MiB，默认 16，上传最多 8 MiB，0 跳过")
+    cli.add_argument("--net-samples", type=bounded_int(1, 3), default=1, help="HTTPS 吞吐轮数，默认 1")
+    cli.add_argument("--ping-count", type=bounded_int(2, 12), default=6, help="每个目标的 ICMP 样本数")
+    china_routes = cli.add_mutually_exclusive_group()
+    china_routes.add_argument("--china-routes", action="store_true", default=None,
+                              help="测至广东电信、联通、移动样本，IPv4 可用的模式下默认开启")
+    china_routes.add_argument("--no-china-routes", dest="china_routes", action="store_false", help="跳过广东三网回程")
+    cli.add_argument("--route", action="append", default=[], type=lambda s: named_destination(s, net_host),
+                     metavar="名称=IP或域名", help="追加回程目标，可重复")
+    cli.add_argument("--bank-region", choices=("all", "us", "hk", "cn", "none"), default="all",
+                     help="银行默认组，美港中大陆，可选 none")
+    cli.add_argument("--bank", action="append", default=[], type=lambda s: named_destination(s, bank_destination),
+                     metavar="名称=https://公开入口", help="追加一个匿名入口，可重复")
+    bank_browser = cli.add_mutually_exclusive_group()
+    bank_browser.add_argument("--bank-browser", action="store_true", default=False, help="显式启用 Linux 上可选的匿名浏览器渲染")
+    bank_browser.add_argument("--no-bank-browser", action="store_true", dest="browser_forbidden", help="即使项目被选中也跳过渲染")
+    cli.add_argument("--smtp-host", type=net_host, help="指定自己的邮件服务器，检查 TCP/25 出站")
+    cli.add_argument("--iperf-host", type=net_host, help="指定有权限的现有 iperf3 服务，双向 TCP 和限速 UDP")
+    cli.add_argument("--iperf-port", type=bounded_int(1, 65535), default=5201, help="iperf3 服务端口")
+    cli.add_argument("--iperf-seconds", type=bounded_int(5, 120), default=30, help="iperf3 每方向秒数，默认 30")
+    cli.add_argument("--iperf-mbps", type=bounded_int(1, 2500), default=300, help="TCP 测试目标限速，默认 300 Mbps")
+    cli.add_argument("--udp-mbps", type=bounded_int(0, 100), default=5, help="UDP 测试目标限速，默认 5 Mbps，0 跳过")
+    cli.add_argument("--latency-host", type=net_host, help="iperf3 期间独立的 TCP 延迟测点，默认 speed.cloudflare.com")
+    cli.add_argument("--latency-port", type=bounded_int(1, 65535), default=443, help="延迟测点的现有 TCP 端口")
+    cli.add_argument("--inbound-host", type=net_host, help="明确指定可测试的自有入站主机，同时测路径 MTU")
+    cli.add_argument("--inbound-tcp-port", type=bounded_int(1, 65535), default=443, help="自有入站 TCP 服务端口")
+    cli.add_argument("--inbound-http3-url", type=bank_destination, help="自有公开 HTTPS/3 URL，用于入站 QUIC 检查")
+    cli.add_argument("--client-proxy-port", type=bounded_int(1, 65535), help="仅客户端模式，使用现有回环 HTTP CONNECT 代理")
+    cli.add_argument("--expected-exit", type=global_ip_arg, help="仅搭配客户端本地代理，核对该测点观测到的公网出口")
+    cli.add_argument("--cloudflare-site", type=bank_destination, help="自有 Cloudflare 公开 HTTPS URL，可测边缘和协议")
+    cli.add_argument("--cloudflare-tunnel-port", type=bounded_int(1, 65535), help="本机已有 cloudflared 指标的回环端口")
+    cli.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
+    cli.add_argument("--self-test-live", action="store_true", help=argparse.SUPPRESS)
+    cli.add_argument("--version", action="version", version=VERSION)
+    return cli
+
+
+def smoke_ip_quality(check, live, live_request):
+    now = datetime(2026, 11, 27, 2, 0, tzinfo=timezone.utc)
+    v4, alt, v6 = "8.8.4.4", "1.1.1.1", "2600:1900:8000::1"
+
+    def reply(value, status=200):
+        body = value if isinstance(value, bytes) else json.dumps(value).encode("utf-8")
+        return result("ok", HTTP=status), {"content-length": str(len(body))}, body
+
+    feeds = reputation_feeds({4, 6}, True)
+    sources = {feed.url: feed for feed in feeds}
+    sources.update({feed.fallback_url: feed for feed in feeds if feed.fallback_url})
+
+    def fixture(url, family, **kwargs):
+        parsed = urlsplit(url)
+        if parsed.hostname == "www.cloudflare.com":
+            return reply(f"ip={v4 if family == socket.AF_INET else v6}\nloc=US\ncolo=LAX\n".encode())
+        if parsed.hostname in ("api.ipify.org", "api6.ipify.org"):
+            return reply((alt if family == socket.AF_INET else v6).encode())
+        if url in sources:
+            feed = sources[url]
+            if feed.fallback_url and url == feed.url:
+                return reply(b"Forbidden", status=403)
+            if feed.layout == "asn":
+                return reply(b'{"asn":64501,"sblid":"SBL202"}\n{"type":"metadata","timestamp":1795741200,"copyright":"Spamhaus"}\n')
+            if feed.layout == "drop":
+                cidr = "8.8.4.0/24" if feed.version == 4 else "2400:cb00::/32"
+                rows = ({"cidr": cidr, "sblid": "SBL101"}, {"type": "metadata", "timestamp": 1795741200})
+                return reply("\n".join(json.dumps(row) for row in rows).encode())
+            if feed.layout == "ipsum":
+                return reply(b"# Last update: Fri, 27 Nov 2026 00:00:00 +0000\n8.8.4.4\t3\n")
+            if feed.layout == "address":
+                return reply(b"8.8.4.4\n2606:4700:4700::1111\n" if not feed.version else b"9.9.9.9\n")
+            if feed.layout == "apple":
+                return reply(b"ip_prefix,country,region,city\n9.9.9.0/24,US,,\n2600:1900:8000::/44,US,,\n")
+            if feed.layout in ("aws", "gcp"):
+                data = {"prefixes": [{"ip_prefix": "9.9.9.0/24", "service": "AMAZON"}]} if feed.layout == "aws" else {
+                    "prefixes": [{"ipv4Prefix": "8.8.0.0/16"}, {"ipv6Prefix": "2600:1900:8000::/44"}]}
+                return reply(data)
+            return reply(b"8.8.4.0/24\n" if feed.version == 4 else b"2600:1900:8000::/44\n")
+        args = parse_qs(parsed.query)
+        if parsed.hostname == "stat.ripe.net":
+            if "network-info" in parsed.path:
+                address = args["resource"][0]
+                prefixes = {v4: ("8.8.4.0/24", "64501"), alt: ("1.1.1.0/24", "13335"),
+                            v6: ("2600:1900:8000::/44", "15169")}
+                prefix, origin = prefixes[address]
+                return reply({"status": "ok", "data": {"prefix": prefix, "asns": [origin]}})
+            state = "invalid_asn" if args["resource"] == ["64501"] else "valid"
+            return reply({"status": "ok", "data": {"status": state}})
+        if parsed.hostname == "ipwho.is":
+            return reply({"success": True, "ip": parsed.path.strip("/"), "country_code": "US", "connection": {"asn": 15169}})
+        if parsed.hostname == "api.ip2location.io":
+            address = args["ip"][0]
+            return reply({"ip": address, "country_code": "CA" if address == v4 else "US", "is_proxy": address == v4})
+        if parsed.hostname == "proxycheck.io":
+            address = parsed.path.rsplit("/", 1)[-1]
+            return reply({"status": "ok", address: {"network": {"type": "Hosting" if address == v4 else "Business"},
+                         "detections": {"proxy": address == v4, "risk": 100 if address == v4 else 10}}})
+        if parsed.hostname == "cloudflare-dns.com":
+            if args["type"] == ["12"]:
+                return reply({"Status": 0, "Answer": [{"type": 12, "data": "dns.example.com."}]})
+            return reply({"Status": 0, "Answer": [{"type": 1, "data": v4}, {"type": 28, "data": v6}]})
+        raise RuntimeError("冒烟夹具缺少主机 " + parsed.hostname)
+
+    def dnsbl_fixture(name):
+        if name == "2.0.0.127.zen.spamhaus.org.":
+            return "DNS", "NOERROR", ["127.0.0.2"]
+        if name == "1.1.1.1.zen.spamhaus.org.":
+            return "DNS", "NOERROR", ["127.0.0.10"]
+        return "DNS", "NXDOMAIN", []
+
+    exits = {label: egress(family, fixture) for label, family, _ in EGRESS_FAMILIES}
+    check(exits["IPv4"]["status"], "inconsistent")
+    check(exits["IPv6"]["status"], "ok")
+    report = ip_quality_report(exits, socket.AF_UNSPEC, request=fixture, dnsbl=dnsbl_fixture, now=now, use_credentials=False)
+    rows = {row["IP"]: row for row in report["出口列表"]}
+    check(set(rows), {v4, alt, v6})
+    first = rows[v4]
+    checks = first["公开网段和黑名单"]
+    check(checks["Spamhaus DROP IPv4"]["status"], "listed")
+    check(checks["Blocklist.de 近期滥用"]["status"], "listed")
+    check(checks["Blocklist.de 近期滥用"]["来源URL"], "https://www.blocklist.de/downloads/export-ips_all.txt")
+    check(checks["Spamhaus ASN-DROP"]["命中详情"][0]["ASN"], 64501)
+    check(checks["IPsum 公共滥用名单汇总"]["命中详情"][0]["来源名单数"], 3)
+    check(first["严格评估"]["结论"], "存在名单或代理关联信号")
+    check(first["严格评估"]["Proxycheck风险分_0至100"], 100)
+    check(first["位置交叉核对"]["是否存在国家地区分歧"], True)
+    check(first["路由归属"]["RPKI"][0]["验证"], "invalid_asn")
+    check(first["反向DNS"]["反向DNS"][0]["正向解析回原IP"], True)
+    check(rows[alt]["严格评估"]["邮件仅PBL"], True)
+    check(rows[alt]["严格评估"]["滥用与威胁证据"], [])
+    check(rows[v6]["公开网段和黑名单"]["Tor Project 出口"]["status"], "unsupported")
+    check(rows[v6]["公开网段和黑名单"]["Apple iCloud Private Relay"]["status"], "listed")
+    check(rows[v6]["地址数据库"]["Spur"]["status"], "skipped")
+    check(first["严格评估"]["分项数据覆盖"]["近期IP滥用"]["status"], "ok")
+    check(first["严格评估"]["分项数据覆盖"]["网段威胁名单"]["status"], "ok")
+    check(first["严格评估"]["分项数据覆盖"]["代理与中继"]["status"], "ok")
+    check(zen_controls(lambda _: ("DNS", "NOERROR", ["127.255.255.254"]))["status"], "unavailable")
+    check(zen_reputation(v6, result("ok"), lambda name: ("DNS", "NOERROR", ["127.0.0.4"])
+                         if name == ipaddress.ip_address(v6).reverse_pointer.split("ip6.arpa")[0] + "zen.spamhaus.org."
+                         else ("DNS", "SERVFAIL", []))["子名单"], ["XBL"])
+    test_feed = ReputationFeed("样本", "https://example.com/", "ipsum", 1, 4, 72)
+    stale = lambda *_args, **_kwargs: reply(b"# Last update: Fri, 20 Nov 2026 00:00:00 +0000\n8.8.4.4\t4\n")
+    check(scan_feed(test_feed, [v4], set(), socket.AF_INET, stale, now)[0]["status"], "stale")
+    malformed = lambda *_args, **_kwargs: reply(b"<html>Limit reached</html>")
+    check(scan_feed(test_feed, [v4], set(), socket.AF_INET, malformed, now)[0]["status"], "unavailable")
+    compressed = gzip.compress(b"# Last update: Fri, 27 Nov 2026 00:00:00 +0000\n8.8.4.4\t2\n")
+    check(scan_feed(test_feed, [v4], set(), socket.AF_INET, lambda *_a, **_kw: reply(compressed), now)[0]["status"], "ok")
+    check(scan_feed(test_feed, [v4], set(), socket.AF_INET, lambda *_a, **_kw: reply(compressed[:-5]), now)[0]["status"], "unavailable")
+
+    def spur_fixture(_url, _family, **kwargs):
+        check(kwargs["headers"]["Token"], "fixture-token")
+        return reply({"ip": v4, "infrastructure": "DATACENTER", "client": {"proxies": ["EXAMPLE_PROXY"]},
+                      "tunnels": [{"type": "VPN", "anonymous": True, "operator": "EXAMPLE"}]})
+
+    spur = spur_profile(v4, socket.AF_INET, spur_fixture, "fixture-token")
+    check(spur["客户端代理"], ["EXAMPLE_PROXY"])
+    check("fixture-token" in json.dumps(spur), False)
+    json.dumps(report, ensure_ascii=False)
+
+    fallback_sources = {"Blocklist.de 近期滥用": result("not_listed"), "IPsum 汇总": result("stale"),
+                        "X4BNet VPN IPv4": result("not_listed"), "Spamhaus DROP IPv4": result("unavailable")}
+    fallback_providers = {"Proxycheck.io": result("unavailable"), "IP2Location.io": result("ok", 开放代理=result("not_listed")),
+                          "Spur": skipped("无授权"), "IPLocate": skipped("无授权")}
+    fallback = strict_ip_summary(fallback_sources, result("unavailable"), fallback_providers, "ok",
+                                 {"各来源国家地区": {}, "是否存在国家地区分歧": False}, result("unavailable"))
+    check(fallback["分项数据覆盖"]["近期IP滥用"]["status"], "ok")
+    check(fallback["分项数据覆盖"]["代理与中继"]["status"], "ok")
+    check(fallback["分项数据覆盖"]["网段威胁名单"]["status"], "unavailable")
+    check(fallback["结论"], "已核查的近期滥用与代理来源未见命中，未公开行为未知")
+
+    if live:
+        # 选用 GCP 公布的两段示例前缀，只向上游查询该公开样本，不打印本机出口。
+        live_exits = {label: {"status": "partial", "出口候选": [address], "出口观测": {"Cloudflare": {"地址": None}}}
+                      for label, address in (("IPv4", "34.80.0.1"), ("IPv6", v6))}
+        observed = ip_quality_report(live_exits, socket.AF_UNSPEC, include_drop=False, request=live_request, use_credentials=False)
+        for row in observed["出口列表"]:
+            sources = row["公开网段和黑名单"]
+            statuses = ", ".join(f"{name}={info['status']}" for name, info in sources.items())
+            print(f"实源 {row['地址族']}  BGP={row['路由归属']['status']}  "
+                  f"Proxycheck.io={row['地址数据库']['Proxycheck.io']['status']}  "
+                  f"IP2Location.io={row['地址数据库']['IP2Location.io']['status']}  {statuses}", flush=True)
+            for name in ("Google Cloud 官方网段", "Blocklist.de 近期滥用"):
+                if sources[name]["status"] not in ("listed", "not_listed"):
+                    print(json.dumps(sources[name], ensure_ascii=False), flush=True)
+            check(sources["Google Cloud 官方网段"]["status"], "listed")
+            check(sources["Blocklist.de 近期滥用"]["status"] in ("listed", "not_listed"), True)
+            measures = row["严格评估"]["分项数据覆盖"]
+            adequate = sum(dimension["status"] == "ok" for dimension in measures.values())
+            print(f"实源 {row['地址族']} 分项覆盖 {adequate}/{len(measures)}", flush=True)
+
+
+def smoke_bank_coverage(check, live, live_request):
+    html = {"content-type": "text/html; charset=utf-8"}
+    title = b"<html><title>Online Banking</title>"
+    shell = title + b"<main id=app></main>"
+    password = title + b"<input type=password autocomplete=current-password>"
+    passkey = title + b"<input type=text autocomplete='username webauthn'>"
+    qr = title + b'<button aria-label="Scan QR code to log on">Open</button><img src="/qr" alt="Scan QR code to log on">'
+    cases = {
+        "Chase": (result("ok", HTTP=200), html, password, "low"),
+        "Bank of America": (result("ok", HTTP=200), html, shell, "unknown"),
+        "Wells Fargo": (result("ok", HTTP=403), html, b"<title>Access Denied</title>", "high"),
+        "汇丰香港": (result("ok", HTTP=200), html, qr, "low"),
+        "中国银行": (result("ok", HTTP=429), {**html, "retry-after": "45"}, b"", "moderate"),
+        "中国工商银行": (result("tls_error"), {}, b"", "unknown"),
+    }
+    homes = {home for _, _, home, _ in BANKS}
+    endpoints = {login: name for _, name, _, login in BANKS}
+    requests = Counter()
+
+    def simulated_request(url, _family, timeout):
+        requests[url] += 1
+        if url in homes:
+            return result("ok", HTTP=200), html, title
+        return cases[endpoints[url]][:3]
+
+    sites = bank_report("all", [], socket.AF_INET, request=simulated_request)
+    for site in sites:
+        check(site["匿名访问风险"]["level"], cases[site["银行"]][3])
+        check(site["账户与交易风控"], "未知")
+    check(len(requests), len(BANKS) * 2)
+    check(max(requests.values()), 1)
+    check(sites[1]["匿名登录入口"]["观测证据"], {"请求结果": "已返回 HTML", "静态登录控件": "未确认"})
+    check(sites[1]["HTTP 层访问风险"]["level"], "low")
+    check(sites[1]["匿名访问风险"]["level"], "unknown")
+    check(sites[2]["HTTP 层访问风险"]["level"], "high")
+    check(sites[4]["HTTP 层访问风险"]["level"], "moderate")
+    check(sites[5]["HTTP 层访问风险"]["level"], "unknown")
+    check(sites[3]["匿名登录入口"]["HTML登录控件"], ["扫码登录控件"])
+    check(page_signals(html, passkey)[1], ["通行密钥输入控件"])
+    check(page_signals(html, title + b'<button>Scan QR code to log on</button>')[1], [])
+    check(page_signals(html, title + b'<div hidden><div><input type=password></div></div>')[1], [])
+    check(page_signals(html, title + b'<input type=password autocomplete=new-password>')[1], [])
+    totals = Counter(site["匿名访问风险"]["level"] for site in sites)
+    summary = " / ".join(f"{label} {totals[level]}" for level, label in BANK_RISK_LABELS.items())
+    print(f"模拟银行 {len(sites)} 家  {summary}", flush=True)
+
+    if live:
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            jobs = [pool.submit(bank_report, region, [], socket.AF_UNSPEC, live_request) for region in ("us", "hk", "cn")]
+            sites = [site for job in jobs for site in job.result()]
+        for site in sites:
+            page = site["匿名登录入口"]
+            print(f"实际公开响应 {site['银行']}  官网 {bank_response_label(site['公开官网'])}  "
+                  f"登录入口 {bank_response_label(page)}  HTTP 层 {site['HTTP 层访问风险']['等级']}  "
+                  f"入口风险 {site['匿名访问风险']['等级']}  {page['观测证据']['请求结果']}", flush=True)
+
+
+def smoke_extended(check):
+    from unittest.mock import patch
+
+    query = cloudflare_dns_query(0x1234)
+    rdata = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + b"\xcb\x00\x71\x20"
+    reply = struct.pack("!6H", 0x1234, 0x8180, 1, 1, 0, 0) + query[12:] + rdata
+    check(dns_wire_result(query, reply)["A记录"], ["203.0.113.32"])
+    check(dns_wire_result(query, b"\x00\x00" + reply[2:])["status"], "unavailable")
+    check(dns_wire_result(query, reply[:-1])["status"], "unavailable")
+    check(dns_wire_result(query, reply[:2] + b"\x83\x80" + reply[4:len(query)])["status"], "partial")
+    check(distribution(range(1, 21))["P95"], 19)
+    check("P95" in distribution([1, 2, 3]), False)
+
+    def trace_fixture(url, family, **kwargs):
+        check(kwargs.get("proxy_port"), 9080)
+        return result("ok", HTTP=200), {"cf-ray": "sample-SJC"}, b"ip=8.8.4.4\ncolo=SJC\nwarp=on\nloc=US\nhttp=http/2\n"
+
+    trace = cloudflare_trace(CLOUDFLARE_TRACE, socket.AF_INET, request=trace_fixture, proxy_port=9080)
+    check((trace["出口IP"], trace["边缘节点"], trace["WARP"]), ("8.8.4.4", "SJC", "on"))
+    check(curl_protocol(CLOUDFLARE_TRACE, socket.AF_INET, 3, set())["status"], "skipped")
+
+    def curl_fixture(argv, timeout):
+        check("--http3-only" in argv, True)
+        check("--noproxy" in argv, True)
+        return result("ok", 输出=["3 200 1.1.1.1 0.001 0.02 0.04"])
+
+    with patch.dict(globals(), run_tool=curl_fixture):
+        h3 = curl_protocol(CLOUDFLARE_TRACE, socket.AF_INET, 3, {"HTTP3"})
+        check((h3["status"], h3["实际协商协议"], h3["首字节_ms"]), ("ok", "HTTP/3", 40))
+    metrics = tunnel_metrics('cloudflared_tunnel_ha_connections{protocol="quic"} 2\n'
+                             'cloudflared_tunnel_ha_connections{protocol="http2"} 1\n'
+                             'cloudflared_tunnel_active_streams 9\nsecret_label{token="do-not-report"} 8\n')
+    check(metrics, {"cloudflared_tunnel_ha_connections": 3.0, "cloudflared_tunnel_active_streams": 9.0})
+
+    tcp = iperf_metrics({"end": {"sum_sent": {"bits_per_second": 10 ** 8, "retransmits": 2},
+                                  "sum_received": {"bits_per_second": 9 * 10 ** 7}},
+                         "intervals": [{"sum": {"seconds": 1, "bits_per_second": index * 10 ** 6}} for index in range(1, 21)]},
+                        udp=False)
+    check((tcp["TCP重传"], tcp["接收端_Mbps"], tcp["本端速率分布_Mbps"]["P05"]), (2, 90, 1))
+    udp = iperf_metrics({"end": {"sum_received": {"bits_per_second": 5 * 10 ** 6, "jitter_ms": 4.25,
+                                                  "packets": 100, "lost_packets": 3, "lost_percent": 3}}}, udp=True)
+    check((udp["status"], udp["UDP抖动_ms"], udp["UDP丢包百分比"]), ("ok", 4.25, 3))
+    older = iperf_metrics({"end": {"sum": {"sender": True, "bits_per_second": 5 * 10 ** 6,
+                                         "jitter_ms": 3, "lost_percent": 2}},
+                           "server_output_text": "[SUM] 0.00-5.00 sec 2.90 MBytes 4.8 Mbits/sec 3.0 ms 3/150 (2%) receiver"}, udp=True)
+    check((older["status"], older["发送端_Mbps"], older["接收端_Mbps"]), ("ok", 5, 4.8))
+    pressure = resource_delta((0, [0] * 8, {"memory.some": 0}, {"nr_throttled": 1}),
+                              (2, [50, 0, 10, 24, 6, 0, 0, 10], {"memory.some": 10_000}, {"nr_throttled": 4}))
+    check((pressure["CPU被宿主机抢占百分比"], pressure["PSI阻塞百分比"]["memory.some"],
+           pressure["当前cgroup_CPU限流计数增量"]["nr_throttled"]), (10, 0.5, 3))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(16)
+        port = listener.getsockname()[1]
+        observed = tcp_service("127.0.0.1", port, socket.AF_INET)
+        check(observed["status"], "ok")
+        baseline, records = latency_baseline("127.0.0.1", port, socket.AF_INET, 3)
+        check(baseline["成功数"], 3)
+        value, loaded = sample_under_load(lambda: threading.Event().wait(1.2), baseline, records)
+        check(loaded["成功数"] >= 2, True)
+        check(value, False)
+        configs = parser().parse_args(["--client-only", "--inbound-host", "127.0.0.1", "--inbound-tcp-port", str(port), "--net-mib", "0"])
+        with patch.dict(globals(), cloudflare_report=lambda *_a: {"地址族": {}}, mtu_report=lambda *_a: skipped("样本")):
+            client = make_report(configs)
+        check(client["网络"]["公网入站对照"]["显式目标TCP连接"]["status"], "ok")
+        check(client["网络"]["直连HTTPS吞吐"]["status"], "skipped")
+
+    rendered = bank_browser_evidence({"host": "bank.example", "code": 200, "password": True, "text": True})
+    check(rendered["匿名浏览器访问风险"]["level"], "low")
+    check(bank_browser_evidence({"code": 403, "challenge": True})["匿名浏览器访问风险"]["level"], "moderate")
+    observed_tasks = []
+
+    def browser_probe(tasks):
+        observed_tasks.extend(tasks)
+        return result("ok"), [{"index": item["index"], "code": 200, "password": True, "text": True} for item in tasks]
+
+    def bank_request(url, family, timeout):
+        denied = urlsplit(url).hostname == "blocked.example"
+        return result("ok", HTTP=403 if denied else 200), {"content-type": "text/html"}, b"<html><title>Bank</title>"
+
+    default_args = parser().parse_args([])
+    check(default_args.bank_browser, False)
+    check((default_args.disk_mib, default_args.net_mib, default_args.bench_seconds), (32, 16, 1))
+    args = parser().parse_args(["--bank-browser", "--bank-region", "none", "--bank", "拦截=https://blocked.example/",
+                                "--bank", "可达=https://online.example/"])
+    banks = bank_section(args, socket.AF_UNSPEC, browser_probe, bank_request)["站点"]
+    check([item["index"] for item in observed_tasks], [1])
+    check(banks[0]["浏览器渲染"]["status"], "skipped")
+    check(banks[1]["浏览器渲染"]["已渲染登录控件"], ["可见密码输入控件"])
+    original_pool = ThreadPoolExecutor
+
+    class LimitedPool:
+        def __init__(self, max_workers):
+            self.inner = original_pool(max_workers=1)
+            self.submits = 0
+
+        def __enter__(self):
+            self.inner.__enter__()
+            return self
+
+        def __exit__(self, *details):
+            return self.inner.__exit__(*details)
+
+        def submit(self, function):
+            self.submits += 1
+            if self.submits > 1:
+                raise RuntimeError("test thread quota")
+            return self.inner.submit(function)
+
+    with patch.dict(globals(), ThreadPoolExecutor=LimitedPool):
+        split = local_benchmarks({"cgroup": {}, "进程可用的逻辑CPU数": 2}, 0.05)
+    check(split["status"], "partial")
+    settings = parser().parse_args(["--read-only", "--offline", "--tests", "system,cpu,disk", "--disk-mib", "32", "--net-mib", "32", "--bank-browser",
+                                    "--iperf-host", "127.0.0.1"])
+    live, notes = protected_options(settings, 1024)
+    check((live.disk_mib, live.net_mib, live.bench_seconds, live.iperf_host, live.bank_browser, live.feed_cap),
+          (0, 0, 0, None, False, 2))
+    check(notes["只读巡检"], True)
+    tiny, _ = protected_options(parser().parse_args(["--iperf-host", "127.0.0.1"]), 80)
+    check((tiny.bench_seconds, tiny.disk_mib, tiny.net_mib, tiny.iperf_host), (0, 0, 0, None))
+    safe_offline = make_report(settings)
+    check(safe_offline["磁盘基准"]["status"], "skipped")
+    check(safe_offline["CPU与内存基准"]["status"], "skipped")
+    mounts = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 8:2 / /tmp rw - nfs example rw\n"
+    if sys.platform.startswith("linux"):
+        check(mount_filesystem("/tmp", mounts), "nfs")
+    print("新增模块冒烟通过  客户端真实回环建连、空载/负载采样、iperf3 TCP/UDP、资源压力量化、Cloudflare DNS/HTTP3/Tunnel、银行浏览器门槛。")
+
+
+def smoke_menu(check):
+    from unittest.mock import patch
+
+    default = parser().parse_args([])
+    check(parse_project_selection("6，10, 18-20", default), {"ip", "banks", "cf-edge", "cf-dns", "cf-http"})
+    all_except_disk = parse_project_selection("all,-4", default)
+    check("disk" in all_except_disk, False)
+    check("bank-browser" in all_except_disk, True)
+    check("bank-browser" in parse_project_selection("default", default), False)
+    check(len(PROJECTS), len(set(PROJECT_NAMES)))
+    menu_text = io.StringIO()
+    selected = choose_projects(default, io.StringIO("99\n6,10\n"), menu_text)
+    check(selected, {"ip", "banks"})
+    check("无效项目编号 99" in menu_text.getvalue(), True)
+    check(choose_projects(default, io.StringIO("q\n"), io.StringIO()), None)
+    try:
+        parse_project_selection("banks", parser().parse_args(["--offline"]))
+    except ValueError:
+        pass
+    else:
+        raise RuntimeError("离线模式接受了银行网络项目")
+
+    def unexpected(*_a, **_kw):
+        raise RuntimeError("未选中的操作被调用")
+
+    dns_args = parser().parse_args(["--tests", "dns"])
+    with patch.dict(globals(), inventory=unexpected, disk_benchmark=unexpected, ip_report=unexpected,
+                    bank_section=unexpected, cloudflare_report=unexpected, speed_report=unexpected,
+                    dns_report=lambda _family: {"系统DNS": result("ok")}):
+        report = make_report(dns_args)
+    check(set(report["网络"]), {"DNS"})
+    check([row["参数名"] for row in report["项目结果"] if row["status"] != "not_selected"], ["dns"])
+    check("系统概况" in report, False)
+
+    cf_args = parser().parse_args(["--cloudflare-only", "--family", "4", "--tests", "cf-edge"])
+    with patch.dict(globals(), curl_features=unexpected, curl_protocol=unexpected, cloudflare_site=unexpected,
+                    cloudflare_tunnel=unexpected, cloudflare_wire_dns=unexpected, doh_records=unexpected,
+                    cloudflare_trace=lambda *_a: result("ok", 边缘节点="SJC", WARP="off")):
+        report = make_report(cf_args)
+    check(set(report["网络"]["Cloudflare"]["地址族"]["IPv4"]), {"边缘Trace"})
+    commands = []
+
+    def udp_json(argv, _timeout):
+        commands.append(argv)
+        data = {"end": {"sum_received": {"bits_per_second": 1_000_000, "lost_percent": 0}}}
+        return result("ok"), data
+
+    iperf_args = parser().parse_args(["--client-only", "--tests", "iperf-udp", "--iperf-host", "192.0.2.18"])
+    with patch.object(shutil, "which", return_value="iperf3"), patch.dict(globals(), run_json_tool=udp_json, latency_baseline=unexpected):
+        report = make_report(iperf_args)
+    check(len(commands), 4)
+    check(all("-u" in command for command in commands), True)
+    check(report["网络"]["持续双向与UDP"]["TCP"], [])
+
+    demo = parser().parse_args(["--demo", "--tests", "all,-4"])
+    with patch.dict(globals(), cgroup_limits=unexpected, inventory=unexpected, network_report=unexpected):
+        report = make_report(demo)
+    check("磁盘基准" in report, False)
+    check(report["网络模式"], "演示 / 全部数据为模拟")
+    with redirect_stdout(io.StringIO()) as capture:
+        render(report, as_json=False, summary_only=True)
+    check("项目汇总" in capture.getvalue(), True)
+    check("详细观测" in capture.getvalue(), False)
+    with redirect_stdout(io.StringIO()) as capture:
+        render(report, as_json=True)
+    check(json.loads(capture.getvalue())["运行保护"]["说明"].startswith("演示不联网"), True)
+    print("菜单冒烟通过  多选、范围、排除、取消、模式隔离、选择后只执行对应项目，以及零实测演示。")
+
+
+def smoke_test(live=False, live_request=https_request):
+    def check(actual, expected):
+        if actual != expected:
+            raise RuntimeError(f"冒烟失败，实际 {actual!r}，期望 {expected!r}")
+
+    # 在内存中送入匿名 HTTP 观测，验证分类、同主机跳转及跳转参数脱敏。
+    host = "bank.example"
+    url = "https://" + host + "/"
+    family = socket.AF_INET
+
+    def simulate(sequence):
+        steps = iter(sequence)
+
+        def request(_url, _family, timeout):
+            return next(steps)
+
+        return probe_page(url, family, {host}, request=request)
+
+    html = {"content-type": "text/html; charset=utf-8"}
+    redirected = simulate([(result("ok", HTTP=302), {"location": "/login?state=secret"}, b""),
+                           (result("ok", HTTP=200), html, b"<title>Log in</title><input type=password>")])
+    check(redirected["status"], "http_ok")
+    check(redirected["HTML可见密码字段"], True)
+    check("secret" in json.dumps(redirected), False)
+    scenarios = (
+        (200, html, b"<title>Just a moment...</title>", "challenge"),
+        (200, html, b"<title>Access Denied</title>", "denied"),
+        (200, html, "<title>系统维护中</title>".encode("utf-8"), "maintenance"),
+        (200, html, b"<title>Online banking</title><script>captcha</script>", "http_ok"),
+        (403, html, b"", "denied"), (429, html, b"", "rate_limited"),
+        (451, html, b"", "legal_restriction"), (503, html, b"", "server_error"),
+        (302, {"location": "https://elsewhere.example/path"}, b"", "redirect_unverified"),
+        (302, {"location": "/"}, b"", "redirect_incomplete"),
+    )
+    for code, headers, body, expected in scenarios:
+        check(simulate([(result("ok", HTTP=code), headers, body)])["status"], expected)
+    check(simulate([(result("tls_error"), {}, b"")])["status"], "tls_error")
+
+    check(bank_endpoint_risk(redirected, is_login=True)["level"], "low")
+    grade_cases = (
+        (result("ok", HTTP=200), html, b"<title>System</title><template><input type=password></template>", "unknown"),
+        (result("ok", HTTP=200), html, b"<title>System</title><input type=password hidden>", "unknown"),
+        (result("ok", HTTP=200), html, "<title>系统维护中</title>".encode("utf-8"), "unknown"),
+        (result("ok", HTTP=204), html, b"", "unknown"),
+        (result("ok", HTTP=403), html, b"", "high"),
+        (result("ok", HTTP=451), html, b"", "high"),
+        (result("ok", HTTP=401), html, b"", "unknown"),
+        (result("ok", HTTP=429), {**html, "retry-after": "45"}, b"", "moderate"),
+        (result("ok", HTTP=503), html, b"", "unknown"),
+        (result("body_error", HTTP=403), {"cf-mitigated": "challenge"}, b"", "moderate"),
+        (result("body_error", HTTP=403), {}, b"", "high"),
+        (result("body_error", HTTP=200), {}, b"", "unknown"),
+        (result("dns_error"), {}, b"", "unknown"),
+    )
+    for detail, headers, body, expected in grade_cases:
+        page = simulate([(detail, headers, body)])
+        check(bank_endpoint_risk(page, is_login=True)["level"], expected)
+        if detail.get("HTTP") == 429:
+            check(page["服务建议等待_秒"], 45)
+    check(retry_after_hint("Wed, 21 Oct 2015 07:28:00 GMT")["服务建议重试时间_UTC"], "2015-10-21T07:28:00+00:00")
+    check(retry_after_hint("invalid header"), {})
+
+    def sample_bank_request(url, _family, timeout):
+        if urlsplit(url).hostname == "www.hsbc.com.hk" and urlsplit(url).path == "/auth/":
+            return result("ok", HTTP=403), html, b"<title>Access Denied</title>"
+        return result("ok", HTTP=200), html, b"<html><title>Home</title></html>"
+
+    banks = bank_report("hk", [("样本", "https://bank.example/")], family, request=sample_bank_request)
+    check([item["匿名访问风险"]["等级"] for item in banks], ["高", "低"])
+    check(banks[0]["公开官网"]["匿名访问风险"]["level"], "low")
+    check("HTTP 403" in banks[0]["匿名访问风险"]["官网与登录入口对照"], True)
+    check(banks[0]["账户与交易风控"], "未知")
+    bank_smoke_report = {"网络模式": "样本", "网络": {"银行": {"站点": banks}}}
+    with redirect_stdout(io.StringIO()) as rendered:
+        render(bank_smoke_report, as_json=False)
+    check("银行匿名访问风险  高 1 / 低 1" in rendered.getvalue(), True)
+    with redirect_stdout(io.StringIO()) as rendered:
+        render(bank_smoke_report, as_json=True)
+    check(json.loads(rendered.getvalue())["网络"]["银行"]["站点"][0]["匿名访问风险"]["level"], "high")
+    check(public_ip("127.0.0.1"), False)
+    check(public_ip("::ffff:192.168.0.1"), False)
+    check(public_ip("1.1.1.1"), True)
+    smoke_bank_coverage(check, live, live_request)
+    smoke_ip_quality(check, live, live_request)
+    smoke_extended(check)
+    smoke_menu(check)
+    configs = parser().parse_args(["--offline", "--disk-mib", "1", "--bench-seconds", "1"])
+    check(configs.china_routes, None)
+    before = set(configs.disk_dir.iterdir())
+    offline = make_report(configs)
+    check(offline["网络"]["status"], "skipped")
+    check(offline["CPU与内存基准"]["CPU单线程_SHA256_MiB_s"] > 0, True)
+    check(offline["磁盘基准"]["status"] in ("skipped", "ok"), True)
+    if offline["磁盘基准"]["status"] == "ok":
+        check(offline["磁盘基准"]["随机4KiB_单队列"]["每方向操作数"], 256)
+        check(offline["磁盘基准"]["单次4KiB写入加fsync延迟_ms"]["样本数"], 24)
+    check(set(configs.disk_dir.iterdir()), before)
+    json.dumps(offline, ensure_ascii=False)
+    print(f"冒烟通过  银行风险分级、出口差异、IP信誉、文本与 JSON 报告、目录无新增项。磁盘状态 {offline['磁盘基准']['status']}。")
+
+
+def main():
+    cli = parser()
+    args = cli.parse_args()
+    if args.self_test:
+        smoke_test(args.self_test_live)
+        return 0
+    if args.list_tests:
+        print_project_menu(args, sys.stdout)
+        return 0
+    if not args.demo and not sys.platform.startswith("linux") and not (args.client_only or args.cloudflare_only):
+        cli.error("完整 VPS 诊断需要 Linux，当前平台可用 --client-only 或 --cloudflare-only")
+    if args.client_proxy_port and not args.client_only:
+        cli.error("--client-proxy-port 只用于 --client-only")
+    if args.expected_exit and not args.client_proxy_port:
+        cli.error("--expected-exit 需要搭配 --client-proxy-port")
+    if args.family == "6" and args.china_routes:
+        cli.error("--china-routes 是 IPv4 样本，需使用 auto 或 4")
+    if args.china_routes is None:
+        args.china_routes = args.family != "6"
+    specialized = args.offline or args.ip_only or args.client_only or args.cloudflare_only
+    use_menu = args.menu or (not args.no_menu and args.tests is None and not args.demo and not args.json
+                             and not specialized and sys.stdin.isatty())
+    if use_menu:
+        if not sys.stdin.isatty():
+            cli.error("交互菜单需要可读终端。用 SSH 管道传脚本时请用 --tests 选择项目。")
+        args.selected_projects = choose_projects(args, sys.stdin, sys.stderr)
+        if args.selected_projects is None:
+            print("已取消，未运行检测。", file=sys.stderr)
+            return 0
+    else:
+        try:
+            args.selected_projects = parse_project_selection(args.tests, args) if args.tests is not None else default_projects(args)
+        except ValueError as exc:
+            cli.error(str(exc))
+    if not args.demo and args.selected_projects & {"system", "disk"} and not args.disk_dir.is_dir():
+        cli.error("--disk-dir 必须指向现有目录")
+    if not args.json and not args.demo:
+        print("正在采集 VPS 诊断数据，报告完成后一次输出。", file=sys.stderr, flush=True)
+    render(make_report(args), args.json, summary_only=args.summary)
+    return 0
+
+
+if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    signal.signal(signal.SIGTERM, lambda _signal, _frame: sys.exit(143))
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
